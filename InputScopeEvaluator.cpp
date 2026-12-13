@@ -67,6 +67,8 @@ bool InputScopeEvaluator::EvaluateInputScopeValue(InputScope inputScope, InputMo
     switch (inputScope)
     {
     case IS_URL:
+        return false;
+
     case IS_EMAIL_USERNAME:
     case IS_EMAIL_SMTPEMAILADDRESS:
     case IS_EMAILNAME_OR_ADDRESS:

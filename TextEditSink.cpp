@@ -49,6 +49,19 @@ STDAPI CTextService::OnEndEdit(ITfContext *pContext, TfEditCookie ecReadOnly, IT
         pEnumTextChanges->Release();
     }
 
+    if(fHasTextChanges)_CancelDeferredCandidateRefresh();
+    if(fHasTextChanges && !_IsComposing() && !HasInputScopeOverride() &&
+        _kanaKanjiConverter && _kanaKanjiConverter->TrackingCommit()) {
+        TF_SELECTION selection{};
+        ULONG count=0;
+        if(pContext->GetSelection(ecReadOnly,TF_DEFAULT_SELECTION,1,&selection,&count)==S_OK && count && selection.range){
+            BOOL empty=FALSE;
+            if(selection.range->IsEmpty(ecReadOnly,&empty)==S_OK && empty)
+                _kanaKanjiConverter->ObserveEdit(_GetLeftContextText(ecReadOnly,selection.range));
+            selection.range->Release();
+        }
+    }
+
     //
     // did the selection change?
     // The selection change includes the movement of caret as well. 

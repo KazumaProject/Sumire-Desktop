@@ -4,10 +4,12 @@
 #include <Windows.h>
 
 #include <algorithm>
+#include <set>
 #include <cwctype>
 #include <filesystem>
 #include <fstream>
 #include <iterator>
+#include <limits>
 #include <sstream>
 #include <string>
 #include <system_error>
@@ -451,10 +453,14 @@ std::vector<std::filesystem::path> GetRomajiMapFiles()
         candidates.push_back(std::filesystem::path(envPath));
     }
 
+    const auto localImport = ReadEnvVar(L"LOCALAPPDATA");
+    if (!localImport.empty()) candidates.push_back(std::filesystem::path(localImport) / L"SumireIME" / L"android-romaji.tsv");
+
     AppendMapFileVariants(&candidates, GetModuleDirectory());
     AppendMapFileVariants(&candidates, std::filesystem::current_path());
 
     std::vector<std::filesystem::path> unique;
+    std::set<std::filesystem::path> seen;
     for (const std::filesystem::path& candidate : candidates)
     {
         if (candidate.empty())
@@ -462,18 +468,7 @@ std::vector<std::filesystem::path> GetRomajiMapFiles()
             continue;
         }
 
-        const std::filesystem::path normalized = NormalizePath(candidate);
-        bool exists = false;
-        for (const std::filesystem::path& current : unique)
-        {
-            if (NormalizePath(current) == normalized)
-            {
-                exists = true;
-                break;
-            }
-        }
-
-        if (!exists)
+        if (seen.insert(NormalizePath(candidate)).second)
         {
             unique.push_back(candidate);
         }
@@ -555,15 +550,13 @@ bool TryParsePositiveInt(const std::wstring& value, int* parsed)
         return false;
     }
 
+    int result = 0;
     for (wchar_t ch : value)
     {
-        if (!iswdigit(ch))
-        {
-            return false;
-        }
+        if (ch < L'0' || ch > L'9' || result > ((std::numeric_limits<int>::max)() - (ch - L'0')) / 10) return false;
+        result = result * 10 + (ch - L'0');
     }
-
-    *parsed = _wtoi(value.c_str());
+    *parsed = result;
     return *parsed > 0;
 }
 
@@ -749,8 +742,9 @@ bool ParseMapData(const std::wstring& content, Map* out)
     return !out->empty();
 }
 
-bool LoadMapFile(const std::filesystem::path& path, Map* out)
+bool LoadMapFile(const std::filesystem::path& path, Map* out, android_romaji::Flags& flags)
 {
+    std::error_code ec; if(std::filesystem::file_size(path,ec)>4ULL*1024*1024||ec)return false;
     std::ifstream input(path, std::ios::binary);
     if (!input.is_open())
     {
@@ -763,7 +757,12 @@ bool LoadMapFile(const std::filesystem::path& path, Map* out)
         return false;
     }
 
-    return ParseMapData(Utf8ToWide(bytes), out);
+    const auto content=Utf8ToWide(bytes);android_romaji::Flags parsed;
+    auto first=content.substr(0,content.find(L'\n'));if(!first.empty()&&first.back()==L'\r')first.pop_back();
+    if(first.find(L"# SUMIRE_ANDROID_ROMAJI_V1")==0&&!android_romaji::parseHeader(first,parsed))return false;
+    if(!ParseMapData(content,out))return false;
+    if(parsed.enabled){Map normalized;for(const auto& kv:*out){auto key=kv.first;for(auto& c:key){c=android_romaji::normalize(c);if(c>=L'A'&&c<=L'Z')c+=L'a'-L'A';}auto [it,inserted]=normalized.emplace(key,kv.second);if(!inserted&&(it->second.kana!=kv.second.kana||it->second.consume!=kv.second.consume))return false;}*out=std::move(normalized);}
+    flags=parsed;return true;
 }
 
 Map CreateDefaultMap()
@@ -927,11 +926,12 @@ void RomajiKanaConverter::ReloadFromSettings()
 {
     m_romajiToKana.clear();
     m_loadedMapPath.clear();
+    m_androidFlags={};
 
     for (const std::filesystem::path& candidate : GetRomajiMapFiles())
     {
         Map loadedMap;
-        if (LoadMapFile(candidate, &loadedMap))
+        if (LoadMapFile(candidate, &loadedMap, m_androidFlags))
         {
             m_romajiToKana = std::move(loadedMap);
             m_loadedMapPath = candidate;
@@ -1012,5 +1012,6 @@ std::wstring RomajiKanaConverter::ConvertFromRaw(const std::wstring& raw) const
 std::vector<RomajiKanaConverter::ConversionSpan> RomajiKanaConverter::BuildConversionSpans(
     const std::wstring& raw) const
 {
+    if(m_androidFlags.enabled){auto input=raw;for(auto& c:input){c=android_romaji::normalize(c);if(c>=L'A'&&c<=L'Z')c+=L'a'-L'A';}return android_romaji::spans<Map,ConversionSpan>(input,m_romajiToKana,static_cast<size_t>(m_maxKeyLength),m_androidFlags);}
     return BuildConversionSpansImpl(FullWidthToHalfWidth(raw), m_romajiToKana, m_maxKeyLength);
 }

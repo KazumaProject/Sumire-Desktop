@@ -105,7 +105,7 @@ Exit:
 //
 //----------------------------------------------------------------------------
 
-BOOL CTextService::_IsKeyboardOpen()
+BOOL CTextService::_IsKeyboardOpen() const
 {
     ITfCompartmentMgr *pCompMgr = NULL;
     BOOL fOpen = FALSE;
@@ -123,6 +123,7 @@ BOOL CTextService::_IsKeyboardOpen()
                     fOpen = (BOOL)var.lVal;
                 }
             }
+            pCompartment->Release();
         }
         pCompMgr->Release();
     }
@@ -153,6 +154,7 @@ HRESULT CTextService::_SetKeyboardOpen(BOOL fOpen)
             var.vt = VT_I4;
             var.lVal = fOpen;
             hr = pCompartment->SetValue(_tfClientId, &var);
+            pCompartment->Release();
         }
         pCompMgr->Release();
     }

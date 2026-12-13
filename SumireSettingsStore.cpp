@@ -1,4 +1,4 @@
-#include "SumireSettingsStore.h"
+﻿#include "SumireSettingsStore.h"
 
 #include <algorithm>
 
@@ -8,6 +8,7 @@ constexpr wchar_t kSettingsSubKey[] = L"Software\\Sumire\\Settings";
 constexpr wchar_t kInstallSubKey[] = L"Software\\Sumire";
 constexpr wchar_t kLiveConversionValue[] = L"LiveConversionEnabled";
 constexpr wchar_t kLiveConversionSourceViewValue[] = L"LiveConversionSourceViewEnabled";
+constexpr wchar_t kJisKanaInputValue[] = L"JisKanaInput";
 constexpr wchar_t kCandidatePageSizeValue[] = L"CandidatePageSize";
 constexpr wchar_t kSettingsUiLanguageValue[] = L"SettingsUiLanguage";
 constexpr wchar_t kRomajiMapPathValue[] = L"RomajiMapPath";
@@ -22,8 +23,8 @@ constexpr wchar_t kProfileNameValue[] = L"Name";
 constexpr wchar_t kProfileSourcePathValue[] = L"SourcePath";
 constexpr wchar_t kProfileBuiltPathValue[] = L"BuiltPath";
 constexpr wchar_t kProfileEnabledValue[] = L"Enabled";
-constexpr wchar_t kDefaultZenzModelPreset[] = L"small";
-constexpr wchar_t kDefaultZenzModelRepoXsmall[] = L"https://huggingface.co/Miwa-Keita/zenz-v3.1-xsmall-gguf";
+constexpr wchar_t kDefaultZenzModelPreset[] = L"xsmall";
+constexpr wchar_t kDefaultZenzModelRepoXsmall[] = L"https://huggingface.co/Miwa-Keita/zenz-v3.2-xsmall-gguf";
 constexpr wchar_t kDefaultZenzModelRepoSmall[] = L"https://huggingface.co/Miwa-Keita/zenz-v3.1-small-gguf";
 constexpr int kDefaultCandidatePageSize = 9;
 constexpr int kMinCandidatePageSize = 1;
@@ -285,6 +286,7 @@ Settings Load()
 
     settings.liveConversionEnabled = ReadDwordValue(key, kLiveConversionValue, 1) != 0;
     settings.liveConversionSourceViewEnabled = ReadDwordValue(key, kLiveConversionSourceViewValue, 1) != 0;
+    settings.jisKanaInput = ReadDwordValue(key, kJisKanaInputValue, 0) != 0;
     settings.candidatePageSize = ClampCandidatePageSize(
         static_cast<int>(ReadDwordValue(key, kCandidatePageSizeValue, kDefaultCandidatePageSize)));
     settings.settingsUiLanguage = NormalizeSettingsUiLanguage(ReadStringValue(key, kSettingsUiLanguageValue));
@@ -324,6 +326,7 @@ bool Save(const Settings& settings)
 
     WriteDwordValue(key, kLiveConversionValue, settings.liveConversionEnabled ? 1u : 0u);
     WriteDwordValue(key, kLiveConversionSourceViewValue, settings.liveConversionSourceViewEnabled ? 1u : 0u);
+    WriteDwordValue(key, kJisKanaInputValue, settings.jisKanaInput ? 1u : 0u);
     WriteDwordValue(key, kCandidatePageSizeValue, static_cast<DWORD>(ClampCandidatePageSize(settings.candidatePageSize)));
     WriteStringValue(key, kSettingsUiLanguageValue, NormalizeSettingsUiLanguage(settings.settingsUiLanguage));
     WriteStringValue(key, kRomajiMapPathValue, settings.romajiMapPath);

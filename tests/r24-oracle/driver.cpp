@@ -1,0 +1,3 @@
+#include "AndroidFusion.h"
+#include <iostream>
+int main(){int n,e,r,l;while(std::cin>>n>>e>>r>>l){std::vector<android_fusion::Input> c;std::vector<float> lm;for(int i=0;i<n;++i){int ch,cost,extra,pin,stand;float edit,score;std::cin>>ch>>cost>>edit>>extra>>pin>>stand>>score;android_fusion::Input x;x.surface=L"候補"+std::wstring(1,L'A'+i);x.reading=ch==0?L"はし":L"ほし";x.cost=cost;x.edit=edit;x.extra=extra;x.channel=static_cast<android_fusion::Channel>(ch);x.pinned=pin;x.standalone=stand;c.push_back(x);lm.push_back(score);}auto out=android_fusion::rank(c,lm,e,r,l);for(size_t i=0;i<out.size();++i){if(i)std::cout<<',';std::cout<<out[i];}std::cout<<'\n';}}

@@ -779,10 +779,12 @@ bool HandleClient(HANDLE pipe)
 
     std::wstring reading;
     std::wstring leftContext;
+    std::wstring rightContext;
     std::wstring modelPath;
     std::wstring modelRepo;
     if (!ReadWideString(pipe, request.readingChars, &reading) ||
         !ReadWideString(pipe, request.leftContextChars, &leftContext) ||
+        !ReadWideString(pipe, request.rightContextChars, &rightContext) ||
         !ReadWideString(pipe, request.modelPathChars, &modelPath) ||
         !ReadWideString(pipe, request.modelRepoChars, &modelRepo))
     {

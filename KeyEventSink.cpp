@@ -16,6 +16,8 @@
 #include "Globals.h"
 #include "TextService.h"
 #include "CandidateList.h"
+#include "JisKana.h"
+#include <ime.h>
 
 #include <cwctype>
 
@@ -30,14 +32,6 @@ static const GUID GUID_PRESERVEDKEY_ONOFF = {
     {0xa6, 0xea, 0x00, 0x06, 0x5b, 0x84, 0x43, 0x5c}
 };
 
-/* 6a0bde42-6adf-11d7-a6ea-00065b84435c */
-static const GUID GUID_PRESERVEDKEY_F6 = {
-    0x6a0bde42,
-    0x6adf,
-    0x11d7,
-    {0xa6, 0xea, 0x00, 0x06, 0x5b, 0x84, 0x43, 0x5c}
-};
-
 //
 // the preserved keys declaration
 //
@@ -46,13 +40,11 @@ static const GUID GUID_PRESERVEDKEY_F6 = {
 //
 static const TF_PRESERVEDKEY c_pkeyOnOff0 = { 0xC0, TF_MOD_ALT };
 static const TF_PRESERVEDKEY c_pkeyOnOff1 = { VK_KANJI, TF_MOD_IGNORE_ALL_MODIFIER };
-static const TF_PRESERVEDKEY c_pkeyF6 = { VK_F6, TF_MOD_ON_KEYUP };
 
 //
 // the description for the preserved keys
 //
 static const WCHAR c_szPKeyOnOff[] = L"OnOff";
-static const WCHAR c_szPKeyF6[] = L"Function 6";
 
 namespace
 {
@@ -131,6 +123,15 @@ BOOL CTextService::_IsKeyEaten(ITfContext* pContext, WPARAM wParam, LPARAM lPara
         return FALSE;
     }
 
+    if (wParam == 'G' && (GetKeyState(VK_CONTROL) & 0x8000) && (GetKeyState(VK_SHIFT) & 0x8000) && !(GetKeyState(VK_MENU) & 0x8000) && _IsKeyboardOpen() && !HasInputScopeOverride() && _compositionState.GetPhase() == CompositionPhase::Idle)
+        return TRUE;
+
+    if (wParam == VK_SPACE && (GetKeyState(VK_CONTROL) & 0x8000) &&
+        (GetKeyState(VK_SHIFT) & 0x8000) && !(GetKeyState(VK_MENU) & 0x8000) &&
+        _IsKeyboardOpen() && GetEffectiveInputMode() == InputMode::Hiragana &&
+        !HasInputScopeOverride() && _compositionState.GetPhase() == CompositionPhase::Idle)
+        return TRUE;
+
     std::wstring command;
     if (_TryGetKeymapCommand(wParam, lParam, &command))
     {
@@ -159,7 +160,7 @@ BOOL CTextService::_IsKeyEaten(ITfContext* pContext, WPARAM wParam, LPARAM lPara
 
 std::wstring CTextService::_GetKeymapStatus() const
 {
-    if (GetEffectiveInputMode() == InputMode::DirectInput)
+    if (!_IsKeyboardOpen() || GetEffectiveInputMode() == InputMode::DirectInput)
     {
         return L"DirectInput";
     }
@@ -179,8 +180,44 @@ std::wstring CTextService::_GetKeymapStatus() const
     }
 }
 
+wchar_t CTextService::_JisKanaCharacter(WPARAM key, LPARAM flags) const
+{
+    if (!_jisKana || !_IsKeyboardOpen() || (flags & (1L << 24)) ||
+        (GetKeyState(VK_CONTROL) & 0x8000) || (GetKeyState(VK_MENU) & 0x8000) ||
+        (GetKeyState(VK_LWIN) & 0x8000) || (GetKeyState(VK_RWIN) & 0x8000)) return 0;
+    const auto mode = _GetCompositionInputMode();
+    if (mode != InputMode::Hiragana && mode != InputMode::FullwidthKatakana &&
+        mode != InputMode::HalfwidthKatakana) return 0;
+    UINT scan = (static_cast<UINT>(flags) >> 16) & 0xff;
+    if (!scan) scan = MapVirtualKeyW(static_cast<UINT>(key), MAPVK_VK_TO_VSC);
+    return JisKana::FromScanCode(scan, (GetKeyState(VK_SHIFT) & 0x8000) != 0);
+}
+
 bool CTextService::_TryGetKeymapCommand(WPARAM wParam, LPARAM lParam, std::wstring* command) const
 {
+    if (!HasInputScopeOverride() && !(GetKeyState(VK_CONTROL) & 0x8000) &&
+        !(GetKeyState(VK_MENU) & 0x8000) && !(GetKeyState(VK_SHIFT) & 0x8000))
+    {
+        const wchar_t* action = nullptr;
+        switch (wParam)
+        {
+        case VK_KANA: action = L"ToggleJisKana"; break;
+        case VK_DBE_ROMAN: action = L"UseRomaji"; break;
+        case VK_DBE_NOROMAN: action = L"UseJisKana"; break;
+        case VK_DBE_HIRAGANA: case VK_IME_ON: action = L"IMEOn"; break;
+        case VK_IME_OFF: action = L"IMEOff"; break;
+        }
+        if (action)
+        {
+            if (command) *command = action;
+            return true;
+        }
+    }
+    if (_JisKanaCharacter(wParam, lParam))
+    {
+        if (command) *command = L"InsertCharacter";
+        return true;
+    }
     bool printableAscii = false;
     const std::wstring key = SumireKeymap::NormalizeKeyStroke(wParam, lParam, &printableAscii);
     if (key.empty())
@@ -266,6 +303,7 @@ STDAPI CTextService::OnKeyDown(ITfContext* pContext, WPARAM wParam, LPARAM lPara
     if (*pfEaten)
     {
         // IME 側で処理するキーは EditSession で処理
+        _EnsureConverter();
         _InvokeKeyHandler(pContext, wParam, lParam);
     }
     return S_OK;
@@ -336,7 +374,6 @@ STDAPI CTextService::OnPreservedKey(ITfContext* pContext, REFGUID rguid, BOOL* p
     }
     else
     {
-        // GUID_PRESERVEDKEY_F6 は今のところ何もしない（サンプルのまま）
         *pfEaten = FALSE;
     }
 
@@ -429,18 +466,8 @@ BOOL CTextService::_InitPreservedKey()
         lstrlen(c_szPKeyOnOff));
     DebugLogHr(L"[KeyEventSink] PreserveKey KANJI", hr);
 
-    // register F6 key (サンプルのまま登録しておく。必要なら後で利用可能)
-    hr = pKeystrokeMgr->PreserveKey(_tfClientId,
-        GUID_PRESERVEDKEY_F6,
-        &c_pkeyF6,
-        c_szPKeyF6,
-        lstrlen(c_szPKeyF6));
-    DebugLogHr(L"[KeyEventSink] PreserveKey F6", hr);
-
     pKeystrokeMgr->Release();
-
-    DebugLogBool(L"[KeyEventSink] _InitPreservedKey", (hr == S_OK));
-    return (hr == S_OK);
+    return TRUE;
 }
 
 //+---------------------------------------------------------------------------
@@ -459,7 +486,6 @@ void CTextService::_UninitPreservedKey()
 
     pKeystrokeMgr->UnpreserveKey(GUID_PRESERVEDKEY_ONOFF, &c_pkeyOnOff0);
     pKeystrokeMgr->UnpreserveKey(GUID_PRESERVEDKEY_ONOFF, &c_pkeyOnOff1);
-    pKeystrokeMgr->UnpreserveKey(GUID_PRESERVEDKEY_F6, &c_pkeyF6);
 
     pKeystrokeMgr->Release();
 }

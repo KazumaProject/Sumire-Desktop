@@ -1,0 +1,20 @@
+[
+  {
+    "archive": "llama.cpp-ab9a3240a9da941fdef5cd4a25f2b97c2f5a67aa.zip",
+    "archive_sha256": "0cd14b18f1445200c7588cf8dc090caa4da29f23805e3f962079eaa1489b1fab",
+    "destination": "third_party/llama.cpp",
+    "role": "legacy Windows service (retained reference)"
+  },
+  {
+    "archive": "llama.cpp-88b97a47dc7f5892e2d5a6856fbe9cfe237f9e5c.zip",
+    "archive_sha256": "54d06dd27b45a6777f6ccae7412a47bab1bb16c45c49def135afcead75c9cff1",
+    "destination": "desktop-zenz/llama.cpp",
+    "role": "Android Zenz native backend"
+  },
+  {
+    "archive": "llama.cpp-87fc32a540247fdf74e0f34ed534b6790ed2501b.zip",
+    "archive_sha256": "ddc08fdcf109f446a0905e666ca41f95522c5d9b7f95df3a42ea5aa7a3b68ef2",
+    "destination": "desktop-ai/llama.cpp",
+    "role": "Android generic AI runtime and Nazuna"
+  }
+]

@@ -1,3 +1,6 @@
+﻿#include "AndroidDateCandidates.h"
+#include "AndroidNumeralCandidates.h"
+#include "AndroidNumberReading.h"
 #include "KanaKanjiConverter.h"
 
 #ifndef NOMINMAX
@@ -11,6 +14,9 @@
 #include <filesystem>
 #include <cstdlib>
 #include <future>
+#include <set>
+#include <map>
+#include <exception>
 #include <fstream>
 #include <cmath>
 #include <utility>
@@ -23,6 +29,18 @@
 #include "PersonNameLexicon.h"
 #include "SumireSettingsStore.h"
 #include "ZenzClient.h"
+#include "AndroidEngine.h"
+#include "AndroidUtility.h"
+#include "AndroidLearning.h"
+#include "AndroidAi.h"
+#include "AndroidNgWords.h"
+#include "AndroidExtras.h"
+#include "AndroidDakutenRescue.h"
+#include "AndroidLayer2Merge.h"
+#include "AndroidLayer2.h"
+#include "AndroidJointPool.h"
+#include "AndroidSavedOrder.h"
+#include "AndroidTailPrediction.h"
 
 namespace
 {
@@ -124,7 +142,7 @@ bool LoadConnectionMatrix(
     input.seekg(0, std::ios::end);
     const std::streamoff byteCount = input.tellg();
     input.seekg(0, std::ios::beg);
-    if (byteCount <= 0 || (byteCount % 2) != 0)
+    if (byteCount <= 0 || byteCount > 128LL * 1024 * 1024 || (byteCount % 2) != 0)
     {
         return false;
     }
@@ -172,7 +190,8 @@ int GetConnectionCost(
         return 0;
     }
 
-    return matrix[static_cast<size_t>(leftId) * static_cast<size_t>(dimension) + static_cast<size_t>(rightId)];
+    const size_t offset=static_cast<size_t>(leftId)*static_cast<size_t>(dimension)+static_cast<size_t>(rightId);
+    return offset<matrix.size()?matrix[offset]:0;
 }
 
 bool IsRawReadingCandidate(const LexiconEntry& entry)
@@ -235,7 +254,7 @@ bool IsKatakanaFallbackCandidate(const LexiconEntry& entry)
 
 int GetAdjustedWordCost(const LexiconEntry& entry)
 {
-    int cost = entry.wordCost;
+    int cost = std::clamp(entry.wordCost, -32768, 32767);
     if (IsRawReadingCandidate(entry))
     {
         cost += 2500;
@@ -366,6 +385,7 @@ std::vector<std::filesystem::path> GetMozcDictionaryDirectories()
     AppendDirectoryVariants(&candidates, std::filesystem::current_path());
 
     std::vector<std::filesystem::path> unique;
+    std::set<std::filesystem::path> seen;
     for (const std::filesystem::path& candidate : candidates)
     {
         if (candidate.empty())
@@ -373,18 +393,7 @@ std::vector<std::filesystem::path> GetMozcDictionaryDirectories()
             continue;
         }
 
-        bool exists = false;
-        const std::filesystem::path normalizedCandidate = NormalizePath(candidate);
-        for (const std::filesystem::path& current : unique)
-        {
-            if (NormalizePath(current) == normalizedCandidate)
-            {
-                exists = true;
-                break;
-            }
-        }
-
-        if (!exists)
+        if (seen.insert(NormalizePath(candidate)).second)
         {
             unique.push_back(candidate);
         }
@@ -408,6 +417,12 @@ std::vector<std::filesystem::path> GetUserDictionaryFiles()
         candidates.push_back(std::filesystem::path(profile.builtPath));
     }
 
+    const auto localImport = ReadEnvVar(L"LOCALAPPDATA");
+    if (!localImport.empty()) {
+        candidates.push_back(std::filesystem::path(localImport) / L"SumireIME" / L"android-user-dictionary.tsv");
+        candidates.push_back(std::filesystem::path(localImport) / L"SumireIME" / L"android-system-user-dictionary.tsv");
+    }
+
     std::wstring envFile = ReadEnvVar(L"SUMIRE_USER_DICTIONARY_PATH");
     if (envFile.empty())
     {
@@ -419,6 +434,7 @@ std::vector<std::filesystem::path> GetUserDictionaryFiles()
     }
 
     std::vector<std::filesystem::path> unique;
+    std::set<std::filesystem::path> seen;
     for (const std::filesystem::path& candidate : candidates)
     {
         if (candidate.empty())
@@ -432,18 +448,7 @@ std::vector<std::filesystem::path> GetUserDictionaryFiles()
             continue;
         }
 
-        bool exists = false;
-        const std::filesystem::path normalizedCandidate = NormalizePath(candidate);
-        for (const std::filesystem::path& current : unique)
-        {
-            if (NormalizePath(current) == normalizedCandidate)
-            {
-                exists = true;
-                break;
-            }
-        }
-
-        if (!exists)
+        if (seen.insert(NormalizePath(candidate)).second)
         {
             unique.push_back(candidate);
         }
@@ -637,6 +642,8 @@ std::wstring BuildCandidateSignature(const ConversionCandidate& candidate)
 }
 }
 
+namespace { std::vector<AndroidNgRule> GetDesktopNgRules(); }
+
 KanaKanjiConverter::KanaKanjiConverter()
     : _lexicons(std::make_shared<LexiconRegistry>())
 {
@@ -645,11 +652,45 @@ KanaKanjiConverter::KanaKanjiConverter()
 
     for (const std::filesystem::path& directory : GetMozcDictionaryDirectories())
     {
-        std::shared_ptr<MozcSystemLexicon> mozcLexicon = std::make_shared<MozcSystemLexicon>(directory);
+        std::shared_ptr<MozcSystemLexicon> mozcLexicon;
+        try { mozcLexicon = std::make_shared<MozcSystemLexicon>(directory); }
+        catch (const std::exception&) { continue; } // Damaged system dictionary: try the next directory / built-in lexicon.
         if (mozcLexicon->IsLoaded())
         {
             AddLexicon(mozcLexicon);
             LoadConnectionMatrix(directory / L"connection_single_column.bin", &_connectionMatrix, &_connectionDimension);
+            _androidRuntime = directory.parent_path() / L"android-runtime";
+            _extras = std::make_shared<AndroidExtras>(directory.parent_path());
+            auto androidEngine = std::make_shared<AndroidEngine>();
+            const auto importedRulesRoot = ReadEnvVar(L"LOCALAPPDATA");
+            const auto importedRules = importedRulesRoot.empty() ? std::filesystem::path{} : std::filesystem::path(importedRulesRoot) / L"SumireIME" / L"android-ngram-rules.tsv";
+            if (androidEngine->Load(directory, _connectionMatrix, _connectionDimension, importedRules)) _androidEngine = std::move(androidEngine);
+            // Android categories are opt-in, as in the upstream Android settings.
+            // Read only IDs found in the bundled tree, never arbitrary paths from the config.
+            const auto root = directory.parent_path() / L"android-categories";
+            const auto local = ReadEnvVar(L"LOCALAPPDATA");
+            if (!local.empty())
+            {
+                std::ifstream enabled(std::filesystem::path(local) / L"SumireIME" / L"enabled-categories.txt");
+                std::string id;
+                std::set<std::string> loadedIds;
+                while (std::getline(enabled, id))
+                {
+                    if (!id.empty() && id.back() == '\r') id.pop_back();
+                    if (id.empty() || id[0] == '#') continue;
+                    if (id.find_first_not_of("abcdefghijklmnopqrstuvwxyz0123456789_/") != std::string::npos) continue;
+                    const auto category = root / std::filesystem::path(id);
+                    // Reject rooted paths; only known dictionary directories are accepted.
+                    if (id.front() == '/' || id.back() == '/' || id.find("//") != std::string::npos ||
+                        !loadedIds.insert(id).second || !std::filesystem::exists(category / L"yomi_termid.louds")) continue;
+                    try
+                    {
+                        auto lexicon = std::make_shared<MozcSystemLexicon>(category, DictionaryKind::Classified);
+                        if (lexicon->IsLoaded()) AddLexicon(lexicon);
+                    }
+                    catch (const std::exception&) { /* Keep the core IME usable if an optional category is damaged. */ }
+                }
+            }
             break;
         }
     }
@@ -673,6 +714,8 @@ KanaKanjiConverter::KanaKanjiConverter()
     }
 
     AddLexicon(std::make_shared<BuiltInSystemLexicon>());
+    const auto local = ReadEnvVar(L"LOCALAPPDATA");
+    if(!local.empty()) { _learning=std::make_shared<AndroidLearning>(std::filesystem::path(local)/L"SumireIME"); AddLexicon(_learning); }
 }
 
 void KanaKanjiConverter::AddLexicon(const std::shared_ptr<ILexicon>& lexicon)
@@ -708,6 +751,9 @@ ConversionResult KanaKanjiConverter::Convert(
         return result;
     }
 
+    // The legacy lattice is quadratic in dense dictionaries. Preserve input as a raw
+    // candidate rather than build an unbounded graph for unusually long compositions.
+    if(reading.size()>512){if(options.zenzOnly||ShouldCancel(shouldCancel))return result;return BuildZenzOnlyResult(reading,reading);}
     const bool zenzEnabled = options.useZenz && _zenzClient != nullptr && _zenzClient->IsEnabled();
 
     if (options.zenzOnly)
@@ -718,15 +764,29 @@ ConversionResult KanaKanjiConverter::Convert(
         }
 
         const DWORD timeoutMs = static_cast<bool>(shouldCancel) ? 800u : 1200u;
-        return BuildZenzOnlyResult(
-            reading,
-            _zenzClient->Generate(
-                reading,
-                options.leftContext,
-                timeoutMs,
-                shouldCancel));
+        auto generated=BuildZenzOnlyResult(reading,_zenzClient->Generate(reading,options.leftContext,timeoutMs,shouldCancel,options.rightContext));
+        FilterAndroidCandidates(GetDesktopNgRules(),reading,generated,false);
+        return generated;
     }
 
+    if (_androidEngine && reading.size() <= 128 && (std::all_of(reading.begin(), reading.end(), [](wchar_t c){ return c >= 0x3041 && c <= 0x30ff; }) || android_layer2::eligibleInput(reading)))
+    {
+        ConversionResult native;
+        try { native = _androidEngine->Convert(reading, *_lexicons, shouldCancel); } catch (const std::exception&) {}
+        if (ShouldCancel(shouldCancel)) return {};
+        if (!native.candidates.empty() && !native.candidates.front().bunsetsu.empty())
+        {
+            if (_learning) { _learning->RerankContext(reading,options.leftContext,native.candidates,false); _learning->Promote(reading,options.leftContext,native); android_layer2::updateBoundaries(native); }
+            auto& tail = native.candidates.front().bunsetsu.back();
+            std::vector<LexiconEntry> predictions; _lexicons->LookupPrediction(tail.reading, &predictions);
+            for (const auto& p : predictions) AppendUnique(&tail.alternatives, p.surface);
+            if(zenzEnabled&&!ShouldCancel(shouldCancel)) FuseZenzCandidate(reading,_zenzClient->Generate(reading,options.leftContext,1200u,shouldCancel,options.rightContext),&native);
+            android_numeral::append(native,reading);
+            android_number::append(native,reading);
+            FilterBlocked(reading,native);
+            return native;
+        }
+    }
     const int kInf = std::numeric_limits<int>::max() / 8;
     const size_t length = reading.size();
 
@@ -750,7 +810,7 @@ ConversionResult KanaKanjiConverter::Convert(
         for (const LexiconEntry& entry : entries)
         {
             const size_t entryLength = entry.reading.size();
-            if (entryLength == 0 || start + entryLength > length)
+            if (entryLength == 0 || entryLength > length - start || entry.surface.empty() || reading.compare(start,entryLength,entry.reading)!=0)
             {
                 continue;
             }
@@ -759,7 +819,9 @@ ConversionResult KanaKanjiConverter::Convert(
             PathStep node;
             node.start = start;
             node.entry = entry;
-            lattice[end].push_back(std::move(node));
+            auto& bucket=lattice[end];
+            if(bucket.size()<256)bucket.push_back(std::move(node));
+            else {auto worst=std::max_element(bucket.begin(),bucket.end(),[](const auto& a,const auto& b){return GetAdjustedWordCost(a.entry)<GetAdjustedWordCost(b.entry);});if(GetAdjustedWordCost(node.entry)<GetAdjustedWordCost(worst->entry))*worst=std::move(node);}
         }
     }
 
@@ -785,7 +847,7 @@ ConversionResult KanaKanjiConverter::Convert(
             if (node.start == 0)
             {
                 PathStep::Hypothesis hypothesis;
-                hypothesis.totalCost = wordCost + GetConnectionCost(_connectionMatrix, _connectionDimension, 0, node.entry.rightId);
+                hypothesis.totalCost = wordCost + GetConnectionCost(_connectionMatrix, _connectionDimension, 0, node.entry.leftId);
                 hypotheses.push_back(hypothesis);
                 node.hypotheses = std::move(hypotheses);
                 continue;
@@ -806,7 +868,7 @@ ConversionResult KanaKanjiConverter::Convert(
                     PathStep::Hypothesis hypothesis;
                     hypothesis.totalCost =
                         previousHypothesis.totalCost +
-                        GetConnectionCost(_connectionMatrix, _connectionDimension, previous.entry.leftId, node.entry.rightId) +
+                        GetConnectionCost(_connectionMatrix, _connectionDimension, previous.entry.rightId, node.entry.leftId) +
                         wordCost;
                     hypothesis.prevEnd = static_cast<int>(node.start);
                     hypothesis.prevIndex = static_cast<int>(prevIndex);
@@ -850,7 +912,7 @@ ConversionResult KanaKanjiConverter::Convert(
             TerminalHypothesis terminal;
             terminal.totalCost =
                 hypothesis.totalCost +
-                GetConnectionCost(_connectionMatrix, _connectionDimension, node.entry.leftId, 0);
+                GetConnectionCost(_connectionMatrix, _connectionDimension, node.entry.rightId, 0);
             terminal.nodeIndex = static_cast<int>(nodeIndex);
             terminal.rank = static_cast<int>(rank);
             terminals.push_back(terminal);
@@ -859,7 +921,7 @@ ConversionResult KanaKanjiConverter::Convert(
 
     if (terminals.empty())
     {
-        return result;
+        return BuildZenzOnlyResult(reading,reading);
     }
 
     std::sort(
@@ -919,6 +981,22 @@ ConversionResult KanaKanjiConverter::Convert(
         return result;
     }
 
+    if (_learning) { _learning->RerankContext(reading,options.leftContext,result.candidates,false); _learning->Promote(reading,options.leftContext,result); }
+    // Offer prefix completions only as selectable alternatives, never as the live top result.
+    // Restrict to the final segment to avoid expanding already-converted text.
+    if (!result.candidates[0].bunsetsu.empty() && !ShouldCancel(shouldCancel))
+    {
+        auto& last = result.candidates[0].bunsetsu.back();
+        std::vector<LexiconEntry> predictions;
+        _lexicons->LookupPrediction(last.reading, &predictions);
+        for (const auto& prediction : predictions) AppendUnique(&last.alternatives, prediction.surface);
+    }
+    if(zenzEnabled&&!ShouldCancel(shouldCancel)) FuseZenzCandidate(reading,_zenzClient->Generate(reading,options.leftContext,1200u,shouldCancel,options.rightContext),&result);
+    android_numeral::append(result,reading);
+    android_number::append(result,reading);
+    FilterBlocked(reading,result);
+    if(result.candidates.empty()) return result;
+    result.bestBoundaries.clear();
     const ConversionCandidate& bestCandidate = result.candidates[0];
     for (size_t index = 0; index < bestCandidate.bunsetsu.size(); ++index)
     {
@@ -938,6 +1016,90 @@ ConversionResult KanaKanjiConverter::Convert(
     return result;
 }
 
+void KanaKanjiConverter::RememberCommit(const std::wstring& reading,const std::wstring& surface,bool explicitChoice,const std::wstring& leftContext,int baseCost,bool phrase,int pathLeft,int pathRight,const std::vector<LearningSegment>& segments)
+{
+    if (!_learning) return;
+    int left=-1,right=-1;
+    if(pathLeft>=0&&pathRight>=0&&pathLeft<_connectionDimension&&pathRight<_connectionDimension){left=pathLeft;right=pathRight;}
+    // Only reuse a dictionary connection pair for an exact committed surface/reading.
+    // If no native path metadata exists, only a single exact dictionary word can supply IDs.
+    if(left<0&&!phrase&&_learning->Enabled()&&_lexicons&&_connectionDimension>0){std::vector<LexiconEntry> entries;_lexicons->LookupExact(reading,&entries);
+        for(const auto& e:entries){if(e.dictionaryKind==DictionaryKind::Learned||e.surface!=surface||e.leftId<0||e.rightId<0||e.leftId>=_connectionDimension||e.rightId>=_connectionDimension)continue;left=e.leftId;right=e.rightId;break;}}
+    _learning->Remember(reading,surface,explicitChoice,leftContext,baseCost,phrase,left,right,segments);
+}
+
+bool KanaKanjiConverter::TrackingCommit() const {return _learning&&_learning->TrackingCommit();}
+void KanaKanjiConverter::ObserveEdit(const std::wstring& context){if(_learning)_learning->ObserveEdit(context);}
+void KanaKanjiConverter::ResetLearningContext(){if(_learning)_learning->ResetContext();}
+
+void KanaKanjiConverter::ClearSessionCache() const { if(_androidEngine)_androidEngine->ClearSessionCache(); }
+
+void KanaKanjiConverter::MergeLayer2Candidates(const std::wstring& reading,ConversionResult& result,bool allowAi) const
+{
+    if(!_androidEngine||!_lexicons||!android_layer2::eligibleInput(reading))return;
+    try {
+        auto corrected=_androidEngine->Convert(reading,*_lexicons,{},true);
+        FilterBlocked(reading,corrected);
+        const auto baseline=_androidEngine->Convert(reading,*_lexicons,{});
+        std::vector<LexiconEntry> exact;_lexicons->LookupExact(reading,&exact);
+        const bool protectedExact=std::any_of(exact.begin(),exact.end(),[](const auto& e){return e.dictionaryKind==DictionaryKind::User||e.dictionaryKind==DictionaryKind::Learned;});
+        android_layer2::merge(reading,result,baseline,corrected,protectedExact);
+        // Retain real scores, reading and segmentation of verified neural candidates.
+        bool neuralAlreadyTop=false;
+        if(_extras){std::map<std::wstring,ConversionResult> cache;cache.emplace(reading,baseline);auto lookup=[&](const std::wstring& text){auto it=cache.find(text);if(it==cache.end())it=cache.emplace(text,_androidEngine->Convert(text,*_lexicons,{})).first;return it->second;};auto paths=android_typo::verifyPaths(reading,_extras->CorrectionDetails(reading),lookup,&baseline);
+            neuralAlreadyTop=!paths.empty()&&!result.candidates.empty()&&paths.front().surface==result.candidates.front().surface;
+            for(auto& path:paths){if(IsBlockedCandidate(reading,path.surface))continue;
+                auto existing=std::find_if(result.candidates.begin(),result.candidates.end(),[&](const auto& c){return c.surface==path.surface;});
+                if(existing==result.candidates.end())result.candidates.push_back(std::move(path));
+                else existing->alternatePaths.push_back(std::move(path));
+            }
+            for(const auto& surface:android_typo::rescue(reading,baseline,lookup)){
+                if(IsBlockedCandidate(reading,surface)||std::any_of(result.candidates.begin(),result.candidates.end(),[&](const auto& c){return c.surface==surface;}))continue;
+                ConversionCandidate c;c.reading=reading;c.surface=surface;BunsetsuConversion b;b.length=static_cast<int>(reading.size());b.reading=reading;b.surface=surface;b.alternatives={surface,reading};c.bunsetsu.push_back(std::move(b));result.candidates.push_back(std::move(c));
+            }
+        }
+        auto tails=_androidEngine->Convert(reading,*_lexicons,{},false,true);
+        FilterBlocked(reading,tails);
+        const auto local=ReadEnvVar(L"LOCALAPPDATA");
+        const auto mode=local.empty()?android_tail::Aggressiveness::Conservative:android_tail::loadAggressiveness(std::filesystem::path(local)/L"SumireIME"/L"tail-prediction.mode");
+        android_tail::merge(reading,result,tails,baseline,mode,protectedExact);
+        std::error_code ec;const auto model=allowAi?ReadEnvVar(L"SUMIRE_RERANK_MODEL"):std::wstring{};
+        if(model.empty()||!std::filesystem::is_regular_file(model,ec))android_joint::mergeVerifiedWithoutAi(result,protectedExact||neuralAlreadyTop);
+
+    } catch(const std::exception&) { /* Preserve ordinary conversion. */ }
+}
+
+std::vector<std::wstring> KanaKanjiConverter::SupplementaryCandidates(const std::wstring& reading) const
+{
+    std::vector<std::wstring> result;
+    if(reading==L"きょう"||reading==L"きのう"||reading==L"あした"||reading==L"いま"||reading==L"ことし"||reading==L"きょねん"||reading==L"らいねん"||(reading.size()>=3&&reading.size()<=6&&reading.substr(reading.size()-2)==L"ねん")){
+        auto local=ReadEnvVar(L"LOCALAPPDATA");
+        auto cfg=local.empty()?android_date::Config{}:android_date::loadConfig(std::filesystem::path(local)/L"SumireIME"/L"date-formats.tsv");
+        result=android_date::provide(reading,std::time(nullptr),cfg.order,cfg.disabled);
+    }
+    for(const auto& f:android_number::readingForms(reading)) AppendUnique(&result,f.surface);
+    if(!_extras) return result;
+    for(const auto& candidate:_extras->Auxiliary(reading)) AppendUnique(&result,candidate);
+    if (_androidEngine && reading.size()<3) {
+        try {
+            const auto corrections=android_typo::verifiedWithRescue(reading,_extras->CorrectionDetails(reading),[&](const std::wstring& text){return _androidEngine->Convert(text,*_lexicons,{});});
+            for(const auto& surface:corrections) AppendUnique(&result,surface);
+        } catch(const std::exception&) { /* Keep ordinary conversion available. */ }
+    }
+    return result;
+}
+std::vector<std::wstring> KanaKanjiConverter::EnglishCandidates(const std::wstring& reading) const { return _extras?_extras->English(reading):std::vector<std::wstring>(); }
+std::vector<std::wstring> KanaKanjiConverter::ZeroQueryCandidates(const std::wstring& context) const { auto c=_learning?_learning->ZeroQuery(context):std::vector<std::wstring>();
+    if(_extras)for(const auto& word:_extras->ZeroQuery(context))
+        if(std::find(c.begin(),c.end(),word)==c.end())c.push_back(word);
+    auto rules=GetDesktopNgRules();c.erase(std::remove_if(c.begin(),c.end(),[&](const auto& text){return IsAndroidNgWord(rules,L"",text);}),c.end());return c; }
+
+std::vector<std::wstring> KanaKanjiConverter::UtilityCandidates(const std::wstring& reading) const
+{
+    if (_androidRuntime.empty()) return {};
+    return AndroidUtilityCandidates(_androidRuntime / L"utility" / L"sumire-utility.jar", reading);
+}
+
 bool KanaKanjiConverter::IsZenzEnabled() const
 {
     return _zenzClient != nullptr && _zenzClient->IsEnabled();
@@ -950,3 +1112,16 @@ void KanaKanjiConverter::WarmUpZenzAsync() const
         _zenzClient->WarmUpAsync();
     }
 }
+
+namespace { std::vector<AndroidNgRule> GetDesktopNgRules(){auto local=ReadEnvVar(L"LOCALAPPDATA");return local.empty()?std::vector<AndroidNgRule>{}:LoadAndroidNgRules(std::filesystem::path(local)/L"SumireIME"/L"ng-words.tsv");} }
+bool KanaKanjiConverter::IsBlockedCandidate(const std::wstring& reading,const std::wstring& surface) const {return surface!=reading&&IsAndroidNgWord(GetDesktopNgRules(),reading,surface);}
+void KanaKanjiConverter::FilterBlocked(const std::wstring& reading, ConversionResult& r) const {
+    FilterAndroidCandidates(GetDesktopNgRules(),reading,r,!r.candidates.empty());
+}
+void KanaKanjiConverter::ApplySavedOrder(const std::wstring& reading,std::vector<ConversionCandidate>& candidates) const {const auto local=ReadEnvVar(L"LOCALAPPDATA");if(!local.empty())android_saved_order::apply(reading,candidates,android_saved_order::load(std::filesystem::path(local)/L"SumireIME"/L"candidate-order.tsv"));}
+void KanaKanjiConverter::RerankExplicit(const std::wstring& reading,const std::wstring& context,std::vector<ConversionCandidate>& c,const std::wstring& rightContext) const {AndroidAiRerank(GetModuleDirectory()/L"SumireDesktopAi.exe",reading,context,c,rightContext,_learning?_learning->SelectedStrength():0);if(_learning)_learning->RerankContext(reading,context,c,true);ApplySavedOrder(reading,c);}
+std::wstring KanaKanjiConverter::TranslateExplicit(const std::wstring& text) const {return AndroidAiTranslate(GetModuleDirectory()/L"SumireDesktopAi.exe",text);}
+std::optional<AndroidGrammarCorrection> KanaKanjiConverter::GrammarRule(const std::wstring& text,bool starts) const {if(_androidRuntime.empty())return {};return AndroidGrammarSuggest(_androidRuntime/L"english"/L"verb-forms.tsv",text,starts);}
+std::wstring KanaKanjiConverter::GrammarExplicit(const std::wstring& text) const {if(auto rule=GrammarRule(text,true)){auto r=text;r.replace(rule->start,rule->end-rule->start,rule->replacement);return r;}return AndroidAiGrammar(GetModuleDirectory()/L"SumireDesktopAi.exe",text);}
+
+void KanaKanjiConverter::RejectLearned(const std::wstring& reading,const std::wstring& skipped,const std::wstring& context){if(_learning)_learning->Reject(reading,skipped,context);}

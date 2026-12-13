@@ -11,6 +11,5 @@ class InputScopeEvaluator
 public:
     bool Evaluate(ITfContext* pContext, TfEditCookie ec, InputMode* pMode) const;
 
-private:
     bool EvaluateInputScopeValue(InputScope inputScope, InputMode* pMode) const;
 };

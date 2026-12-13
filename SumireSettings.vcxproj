@@ -135,17 +135,22 @@
     </Link>
   </ItemDefinitionGroup>
   <ItemGroup>
+    <ClCompile Include="AndroidUserDictionary.cpp" />
+    <ClCompile Include="AndroidAi.cpp" />
     <ClCompile Include="KeymapStore.cpp" />
     <ClCompile Include="PersonNameLexicon.cpp" />
     <ClCompile Include="SumireSettingsApp.cpp" />
     <ClCompile Include="SumireSettingsStore.cpp" />
   </ItemGroup>
   <ItemGroup>
+    <ClInclude Include="AndroidUserDictionary.h" />
     <ClInclude Include="ConversionTypes.h" />
     <ClInclude Include="ILexicon.h" />
     <ClInclude Include="KeymapStore.h" />
     <ClInclude Include="PersonNameLexicon.h" />
     <ClInclude Include="SumireSettingsStore.h" />
+    <ClInclude Include="WindowsTheme.h" />
+    <ClInclude Include="SettingsTheme.h" />
     <ClInclude Include="SumireVersion.h" />
   </ItemGroup>
   <ItemGroup>

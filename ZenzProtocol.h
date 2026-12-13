@@ -6,7 +6,7 @@
 namespace ZenzProtocol
 {
 constexpr wchar_t kPipeName[] = L"\\\\.\\pipe\\SumireZenzService";
-constexpr std::uint32_t kVersion = 3;
+constexpr std::uint32_t kVersion = 4;
 
 enum class Command : std::uint32_t
 {
@@ -28,6 +28,7 @@ struct RequestHeader
     std::uint32_t command = static_cast<std::uint32_t>(Command::Generate);
     std::uint32_t readingChars = 0;
     std::uint32_t leftContextChars = 0;
+    std::uint32_t rightContextChars = 0;
     std::uint32_t modelPathChars = 0;
     std::uint32_t modelRepoChars = 0;
     std::uint32_t timeoutMs = 0;

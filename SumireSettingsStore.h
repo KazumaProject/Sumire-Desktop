@@ -1,4 +1,4 @@
-#ifndef SUMIRE_SETTINGS_STORE_H
+﻿#ifndef SUMIRE_SETTINGS_STORE_H
 #define SUMIRE_SETTINGS_STORE_H
 
 #include <windows.h>
@@ -21,14 +21,15 @@ struct Settings
 {
     bool liveConversionEnabled = true;
     bool liveConversionSourceViewEnabled = true;
+    bool jisKanaInput = false;
     int candidatePageSize = 9;
     std::wstring settingsUiLanguage = L"ja";
     std::wstring romajiMapPath;
     bool zenzEnabled = true;
     bool zenzServiceEnabled = true;
-    std::wstring zenzModelPreset = L"small";
+    std::wstring zenzModelPreset = L"xsmall";
     std::wstring zenzModelPath;
-    std::wstring zenzModelRepo = L"https://huggingface.co/Miwa-Keita/zenz-v3.1-small-gguf";
+    std::wstring zenzModelRepo = L"https://huggingface.co/Miwa-Keita/zenz-v3.2-xsmall-gguf";
     std::vector<UserDictionaryProfile> userDictionaryProfiles;
 };
 

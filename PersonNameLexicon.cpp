@@ -3,7 +3,13 @@
 #ifndef NOMINMAX
 #define NOMINMAX
 #endif
+#ifdef _WIN32
 #include <Windows.h>
+#else
+#include <codecvt>
+#include <locale>
+#endif
+#include <limits>
 
 #include <algorithm>
 #include <charconv>
@@ -25,6 +31,7 @@ std::wstring Utf8ToWide(const std::string& value)
         return L"";
     }
 
+#ifdef _WIN32
     const int required = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, value.data(), static_cast<int>(value.size()), nullptr, 0);
     if (required <= 0)
     {
@@ -39,6 +46,9 @@ std::wstring Utf8ToWide(const std::string& value)
     }
 
     return result;
+#else
+    return std::wstring_convert<std::codecvt_utf8<wchar_t>>().from_bytes(value);
+#endif
 }
 
 bool SplitFiveColumns(
@@ -155,6 +165,8 @@ bool LoadTextEntries(
     entriesByReading->clear();
     readingLengths->clear();
 
+    std::error_code fileError;
+    if (std::filesystem::file_size(path,fileError)>64*1024*1024 || fileError) return false;
     std::ifstream input(path, std::ios::binary);
     if (!input)
     {
@@ -165,6 +177,7 @@ bool LoadTextEntries(
         return false;
     }
 
+    bool androidCost = false;
     std::uint32_t nextEntryId = 0;
     std::string line;
     while (std::getline(input, line))
@@ -182,7 +195,9 @@ bool LoadTextEntries(
             line.erase(0, 3);
         }
 
-        if (line.empty() || line[0] == '#')
+        if (!line.empty() && line.back()=='\r') line.pop_back();
+        if (nextEntryId==0 && line=="# SUMIRE_ANDROID_COST_V1") androidCost=true;
+        if (line.empty() || (line[0] == '#' && (!androidCost || line.find('\t') == std::string::npos)))
         {
             continue;
         }
@@ -202,7 +217,9 @@ bool LoadTextEntries(
         entry.surface = Utf8ToWide(std::string(surfaceField));
         entry.leftId = ParseIntField(leftField, "left_id");
         entry.rightId = ParseIntField(rightField, "right_id");
-        entry.wordCost = std::max(100, ParseIntField(costField, "cost") - 6000);
+        const int rawCost = ParseIntField(costField, "cost");
+        if (entry.leftId < 0 || entry.leftId >= 2672 || entry.rightId < 0 || entry.rightId >= 2672 || rawCost < -32768 || rawCost > 32767) continue;
+        entry.wordCost = androidCost ? rawCost : std::max(100, rawCost - 6000);
         entry.dictionaryKind = DictionaryKind::User;
         entry.sourceEntryId = nextEntryId++;
 
@@ -419,6 +436,23 @@ void UserDictionaryLexicon::LookupExact(const std::wstring& reading, std::vector
     }
 
     out->insert(out->end(), it->second.begin(), it->second.end());
+}
+
+void UserDictionaryLexicon::LookupPrediction(const std::wstring& reading, std::vector<LexiconEntry>* out) const
+{
+    if (!out) return;
+    out->clear();
+    if (reading.empty()) return;
+    for (const auto& kv : _entriesByReading) {
+        if (kv.first.size() <= reading.size() || kv.first.compare(0,reading.size(),reading)!=0) continue;
+        for (const auto& entry : kv.second) out->push_back(entry);
+    }
+    std::sort(out->begin(),out->end(),[](const auto& a,const auto& b){
+        if(a.wordCost!=b.wordCost)return a.wordCost<b.wordCost;
+        if(a.reading.size()!=b.reading.size())return a.reading.size()<b.reading.size();
+        return a.sourceEntryId>b.sourceEntryId;
+    });
+    if(out->size()>12)out->resize(12);
 }
 
 bool UserDictionaryLexicon::IsLoaded() const

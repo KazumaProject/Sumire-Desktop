@@ -1,10 +1,16 @@
+﻿#include "AndroidNumberReading.h"
 #include "CompositionState.h"
+#include "JisKana.h"
+#include "AndroidUserDictionary.h"
 
 #include <algorithm>
 #include <cwctype>
 
 #include "KanaKanjiConverter.h"
 #include "RomajiKanaConverter.h"
+#include "DeferredRequestScope.h"
+#include "DeferredCandidateOrder.h"
+#include "AndroidLayer2Merge.h"
 
 namespace
 {
@@ -203,6 +209,7 @@ void CompositionState::Reset()
     _liveConversionCandidates.clear();
     _liveConversionReadingCache.clear();
     _alphabeticPreeditActive = false;
+    _zeroQueryActive = false;
     _rawCursor = 0;
     _caretPosition = 0;
     _preeditCursor = 0;
@@ -233,8 +240,14 @@ void CompositionState::InsertRawChar(WCHAR ch, InputMode mode, const RomajiKanaC
         _rawCursor = static_cast<LONG>(_rawInput.size());
     }
 
-    _rawInput.insert(_rawInput.begin() + _rawCursor, ch);
-    ++_rawCursor;
+    const wchar_t combined = _rawCursor > 0 ? JisKana::Combine(_rawInput[_rawCursor - 1], ch) : 0;
+    if (combined)
+        _rawInput[_rawCursor - 1] = combined;
+    else
+    {
+        _rawInput.insert(_rawInput.begin() + _rawCursor, ch);
+        ++_rawCursor;
+    }
     ResetConversionSession();
     _phase = CompositionPhase::Composing;
     RebuildTexts(mode, converter);
@@ -558,13 +571,19 @@ bool CompositionState::StartConversion(
     const RomajiKanaConverter& converter,
     const std::wstring& leftContext,
     bool liveConversionEnabled,
-    const std::vector<ConversionCandidate>& preferredCandidates)
+    const std::vector<ConversionCandidate>& preferredCandidates,
+    bool allowAi,const std::wstring& rightContext)
 {
     if (_rawInput.empty())
     {
         return false;
     }
 
+    CancelDeferredCandidates();
+    DeferredRequestScope deferred(DeferredRequestScope::NewId());
+    DeferredConversion pending;
+    pending.id=deferred.id;pending.token=deferred.token;pending.deadline=std::chrono::steady_clock::now()+std::chrono::seconds(20);
+    pending.raw=_rawInput;pending.reading=_reading;pending.left=leftContext;pending.right=rightContext;pending.alphabetic=_alphabeticPreeditActive;
     SyncRawCursorFromCaret(mode, converter);
 
     ConversionSession session;
@@ -583,12 +602,21 @@ bool CompositionState::StartConversion(
         segment.start = 0;
         segment.end = static_cast<LONG>(_rawInput.size());
         segment.rawText = _rawInput;
+        if (allowAi)
+            for (const auto& row : AndroidUserDictionary::MatchTemplates(_rawInput))
+                AppendUniqueCandidate(&segment.candidates, row.word);
+        for(const auto& f:android_number::digitForms(_rawInput)) AppendUniqueCandidate(&segment.candidates,f.surface);
+        if(allowAi) for(const auto& utility : kanaKanjiConverter.UtilityCandidates(_rawInput)) AppendUniqueCandidate(&segment.candidates, utility);
         AppendUniqueCandidate(&segment.candidates, halfMixed);
+        for(const auto& english : kanaKanjiConverter.EnglishCandidates(_rawInput)) AppendUniqueCandidate(&segment.candidates, english);
         AppendUniqueCandidate(&segment.candidates, fullMixed);
         AppendUniqueCandidate(&segment.candidates, halfLower);
         AppendUniqueCandidate(&segment.candidates, fullLower);
         AppendUniqueCandidate(&segment.candidates, halfUpper);
         AppendUniqueCandidate(&segment.candidates, fullUpper);
+        if(allowAi) { pending.translationSource=_rawInput; AppendUniqueCandidate(&segment.candidates,kanaKanjiConverter.GrammarExplicit(_rawInput)); AppendUniqueCandidate(&segment.candidates,kanaKanjiConverter.TranslateExplicit(_rawInput)); }
+        segment.candidates.erase(std::remove_if(segment.candidates.begin(),segment.candidates.end(),[&](const auto& c){return kanaKanjiConverter.IsBlockedCandidate(_rawInput,c);}),segment.candidates.end());
+        if(segment.candidates.empty()) segment.candidates.push_back(_rawInput);
         segment.selectedCandidateIndex = 0;
         segment.currentDisplayText = segment.candidates[0];
         session.segments.push_back(segment);
@@ -597,11 +625,11 @@ bool CompositionState::StartConversion(
         bunsetsu.start = 0;
         bunsetsu.length = static_cast<int>(_rawInput.size());
         bunsetsu.reading = _rawInput;
-        bunsetsu.surface = _rawInput;
+        bunsetsu.surface = segment.currentDisplayText;
         bunsetsu.alternatives = segment.candidates;
 
         ConversionCandidate candidate;
-        candidate.surface = halfMixed;
+        candidate.surface = segment.currentDisplayText;
         candidate.reading = _rawInput;
         candidate.bunsetsu.push_back(bunsetsu);
         session.candidatePaths.push_back(candidate);
@@ -621,6 +649,7 @@ bool CompositionState::StartConversion(
 
         session.focusedSegmentIndex = -1;
         _conversionSession = session;
+        if(deferred.pending)_deferred=std::move(pending);
         _phase = CompositionPhase::Converting;
         UpdateBoundariesFromSegments();
         RebuildConversionDisplay();
@@ -639,16 +668,73 @@ bool CompositionState::StartConversion(
     else
     {
         KanaKanjiConverter::ConvertOptions convertOptions;
-        convertOptions.useZenz = !liveConversionEnabled;
+        convertOptions.useZenz = allowAi && !liveConversionEnabled;
         convertOptions.leftContext = leftContext;
+        convertOptions.rightContext = rightContext;
         result = kanaKanjiConverter.Convert(_reading, convertOptions);
     }
 
+    kanaKanjiConverter.MergeLayer2Candidates(_reading,result,allowAi);
+    const auto utility = allowAi ? kanaKanjiConverter.UtilityCandidates(_reading) : std::vector<std::wstring>{};
+    if (!utility.empty()) {
+        ConversionCandidate candidate; candidate.reading = _reading; candidate.surface = utility.front();
+        BunsetsuConversion b; b.start = 0; b.length = static_cast<int>(_reading.size()); b.reading = _reading; b.surface = utility.front(); b.alternatives = utility; AppendUniqueCandidate(&b.alternatives, _reading); candidate.bunsetsu.push_back(std::move(b));
+        result.candidates.insert(result.candidates.begin(), std::move(candidate));
+    }
     if (result.candidates.empty())
     {
-        return false;
+        if (_reading.empty()) return false;
+        ConversionCandidate raw;raw.reading=raw.surface=_reading;BunsetsuConversion b;b.length=static_cast<int>(_reading.size());b.reading=b.surface=_reading;b.alternatives={_reading};raw.bunsetsu.push_back(std::move(b));result.candidates.push_back(std::move(raw));
     }
 
+    const auto supplementary = kanaKanjiConverter.SupplementaryCandidates(_reading);
+    if (!supplementary.empty()) {
+        for(const auto& surface : supplementary) {
+            if(surface.empty() || std::any_of(result.candidates.begin(),result.candidates.end(),[&](const auto& c){return c.surface==surface;})) continue;
+            ConversionCandidate c; c.reading=_reading; c.surface=surface;
+            BunsetsuConversion b; b.start=0; b.length=static_cast<int>(_reading.size()); b.reading=_reading; b.surface=surface; b.alternatives={surface,_reading}; c.bunsetsu.push_back(std::move(b)); result.candidates.push_back(std::move(c));
+        }
+    }
+    kanaKanjiConverter.FilterBlocked(_reading,result);
+    if(result.candidates.empty()) return false;
+    if(preferredCandidates.empty() && rightContext.empty()) android_layer2::promoteExactInput(_reading,result);
+    if(allowAi) {
+        pending.rankSeed=result.candidates;
+        kanaKanjiConverter.RerankExplicit(_reading,leftContext,result.candidates,rightContext);
+        pending.translationSource=result.candidates.front().surface;
+        auto translation=kanaKanjiConverter.TranslateExplicit(pending.translationSource);
+        if(!translation.empty() && !kanaKanjiConverter.IsBlockedCandidate(_reading,translation) && std::none_of(result.candidates.begin(),result.candidates.end(),[&](const auto& c){return c.surface==translation;})) {
+            ConversionCandidate c;c.reading=_reading;c.surface=translation;BunsetsuConversion b;b.start=0;b.length=static_cast<int>(_reading.size());b.reading=_reading;b.surface=translation;b.alternatives={translation};c.bunsetsu.push_back(std::move(b));result.candidates.push_back(std::move(c));
+        }
+    }
+    if (allowAi)
+    {
+        auto templates = AndroidUserDictionary::MatchTemplates(_reading);
+        auto history=AndroidUserDictionary::SymbolHistory(_reading);
+        templates.insert(templates.end(),history.begin(),history.end());
+        std::vector<std::wstring> alternatives;
+        for (const auto& t : templates)
+            if (!kanaKanjiConverter.IsBlockedCandidate(_reading, t.word)) alternatives.push_back(t.word);
+        for (auto it = templates.rbegin(); it != templates.rend(); ++it)
+        {
+            if (FindCandidateIndex(alternatives, it->word) < 0) continue;
+            auto& candidates = result.candidates;
+            candidates.erase(std::remove_if(candidates.begin(), candidates.end(),
+                [&](const auto& c) { return c.surface == it->word; }), candidates.end());
+            ConversionCandidate c;
+            c.reading = _reading;
+            c.surface = it->word;
+            c.totalCost = it->score;
+            BunsetsuConversion b;
+            b.length = static_cast<int>(_reading.size());
+            b.reading = _reading;
+            b.surface = c.surface;
+            b.alternatives = alternatives;
+            c.bunsetsu.push_back(std::move(b));
+            candidates.insert(candidates.begin(), std::move(c));
+        }
+    }
+    kanaKanjiConverter.ApplySavedOrder(_reading,result.candidates);
     session.candidatePaths = result.candidates;
 
     const ConversionCandidate& candidate = session.candidatePaths[0];
@@ -704,6 +790,7 @@ bool CompositionState::StartConversion(
                     static_cast<size_t>(start),
                     static_cast<size_t>(end - start));
                 candidateItem.displayText = JoinSurfaceRange(bunsetsu, startIndex, endIndex + 1);
+                if(kanaKanjiConverter.IsBlockedCandidate(candidateItem.reading,candidateItem.displayText)) continue;
                 AppendUniqueCandidateItem(&session.candidateItems, candidateItem);
 
                 if (startSegmentIndex == endSegmentIndex)
@@ -716,10 +803,84 @@ bool CompositionState::StartConversion(
 
     session.focusedSegmentIndex = -1;
     _conversionSession = session;
+    if(deferred.pending)_deferred=std::move(pending);
     _phase = CompositionPhase::Converting;
     UpdateBoundariesFromSegments();
     RebuildConversionDisplay();
     return true;
+}
+
+bool CompositionState::AppendDeferredCandidate(const KanaKanjiConverter& converter,const std::wstring& surface)
+{
+    const auto& reading=_deferred.alphabetic?_deferred.raw:_deferred.reading;
+    auto& session=_conversionSession;
+    if(surface.empty()||surface.size()>4096||surface.find(L'\0')!=std::wstring::npos||converter.IsBlockedCandidate(reading,surface)||session.segments.empty())return false;
+    if(session.segments.size()==1){
+        auto& seg=session.segments.front();
+        if(FindCandidateIndex(seg.candidates,surface)>=0)return false;
+        // The UI supports at most 50 candidates. Keep the selected index stable, insert a new
+        // AI result into a visible slot when possible, without changing selected text.
+        if(seg.candidates.size()>=50){if(seg.selectedCandidateIndex>=49)return false;seg.candidates.insert(seg.candidates.begin()+49,surface);}
+        else seg.candidates.push_back(surface);
+    }else if(std::any_of(session.candidatePaths.begin(),session.candidatePaths.end(),[&](const auto& p){return p.surface==surface;}))return false;
+    ConversionCandidate c;c.reading=reading;c.surface=surface;
+    BunsetsuConversion b;b.start=0;b.length=static_cast<int>(reading.size());b.reading=reading;b.surface=surface;b.alternatives={surface};c.bunsetsu.push_back(std::move(b));
+    CandidateItem item;item.start=0;item.end=static_cast<LONG>(reading.size());item.startSegmentIndex=0;item.endSegmentIndex=static_cast<int>(session.segments.size())-1;item.sourceCandidateIndex=static_cast<int>(session.candidatePaths.size());item.reading=reading;item.displayText=surface;
+    session.candidatePaths.push_back(std::move(c));AppendUniqueCandidateItem(&session.candidateItems,item);
+    return true;
+}
+
+bool CompositionState::RefreshDeferredCandidates(const KanaKanjiConverter& converter)
+{
+    if(!_deferred.id)return false;
+    if((_phase!=CompositionPhase::Converting&&_phase!=CompositionPhase::CandidateSelecting&&_phase!=CompositionPhase::RechunkSelecting)||_zeroQueryActive||_rawInput!=_deferred.raw||_reading!=_deferred.reading||_alphabeticPreeditActive!=_deferred.alphabetic||std::chrono::steady_clock::now()>=_deferred.deadline||std::any_of(_conversionSession.segments.begin(),_conversionSession.segments.end(),[](const auto& s){return s.isCommitted;})) {CancelDeferredCandidates();return false;}
+    DeferredRequestScope poll(_deferred.id,true,_deferred.token);
+    bool changed=false;
+    // Do not modify currently displayed preedit or segment boundaries. New full-reading
+    // paths are available from the existing rechunk picker for multi-segment conversion.
+    for(const auto& s:converter.UtilityCandidates(_deferred.alphabetic?_deferred.raw:_deferred.reading))changed=AppendDeferredCandidate(converter,s)||changed;
+    if(_deferred.alphabetic)changed=AppendDeferredCandidate(converter,converter.GrammarExplicit(_deferred.raw))||changed;
+    if(!_deferred.rankSeed.empty()) {
+        auto ranked=_deferred.rankSeed;
+        converter.RerankExplicit(_deferred.reading,_deferred.left,ranked,_deferred.right);
+        bool orderChanged=ranked.size()!=_deferred.rankSeed.size();for(size_t i=0;i<std::min(ranked.size(),_deferred.rankSeed.size());++i)if(ranked[i].surface!=_deferred.rankSeed[i].surface){orderChanged=true;break;}
+        if(orderChanged&&_phase!=CompositionPhase::RechunkSelecting){
+            for(auto& seg:_conversionSession.segments){
+                std::vector<std::wstring> names;
+                if(_conversionSession.segments.size()==1){for(const auto& c:ranked)names.push_back(c.surface);}
+                else names=DeferredSegmentOrder(ranked,seg.start,seg.end);
+                changed=ReorderDeferredAlternatives(seg.candidates,seg.selectedCandidateIndex,names)||changed;
+            }
+        }
+    }
+    if(!_deferred.translationSource.empty())changed=AppendDeferredCandidate(converter,converter.TranslateExplicit(_deferred.translationSource))||changed;
+    if(!poll.pending)CancelDeferredCandidates();
+    return changed&&_phase==CompositionPhase::CandidateSelecting;
+}
+
+bool CompositionState::BeginZeroQuery(const std::vector<std::wstring>& candidates)
+{
+    if (_phase != CompositionPhase::Idle || candidates.empty()) return false;
+    Reset();
+    Segment segment;
+    segment.candidates = candidates;
+    segment.selectedCandidateIndex = 0;
+    segment.currentDisplayText = candidates.front();
+    _conversionSession.segments.push_back(std::move(segment));
+    _conversionSession.focusedSegmentIndex = 0;
+    _phase = CompositionPhase::CandidateSelecting;
+    _zeroQueryActive = true;
+    RebuildConversionDisplay();
+    return true;
+}
+
+void CompositionState::FinishZeroQuery()
+{
+    if (_zeroQueryActive) {
+        // Keep the committed composition range when EndComposition is called.
+        _rawInput = L" ";
+        _zeroQueryActive = false;
+    }
 }
 
 void CompositionState::EnterCandidateSelecting()
@@ -746,6 +907,7 @@ bool CompositionState::BeginSegmentSelection()
 
 bool CompositionState::BeginRechunkSelection(const RomajiKanaConverter& converter)
 {
+    if (_zeroQueryActive) return false;
     if (!HasFocusedSegment())
     {
         return false;
@@ -773,6 +935,7 @@ bool CompositionState::BeginRechunkSelection(const RomajiKanaConverter& converte
 
 bool CompositionState::AdjustFocusedSegmentBoundary(bool adjustLeft, const RomajiKanaConverter& converter)
 {
+    if (_zeroQueryActive) return false;
     const Segment* focusedSegment = GetFocusedSegment();
     if (focusedSegment == nullptr)
     {
@@ -1184,6 +1347,7 @@ const std::wstring& CompositionState::GetSelectedCandidate() const
 
 void CompositionState::CancelConversion(InputMode mode, const RomajiKanaConverter& converter)
 {
+    if (_zeroQueryActive) { Reset(); return; }
     if (!_conversionSession.segments.empty())
     {
         _caretPosition = _conversionSession.originalCaretPosition;
@@ -1307,6 +1471,7 @@ void CompositionState::RebuildConversionDisplay()
 
 void CompositionState::ResetConversionSession()
 {
+    CancelDeferredCandidates();
     _conversionSession.segments.clear();
     _conversionSession.candidatePaths.clear();
     _conversionSession.candidateItems.clear();

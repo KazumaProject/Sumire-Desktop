@@ -728,3 +728,10 @@ Exit:
         pSource->Release();
     return hr;
 }
+
+void CCandidateList::_RefreshCandidates(){
+    auto* window=_pCandidateWindow;if(!window)return;
+    window->AddRef();
+    try {window->_RefreshFromState();}catch(...){window->Release();throw;}
+    window->Release();
+}

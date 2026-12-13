@@ -1,6 +1,5 @@
 param(
-    [Parameter(Mandatory = $true)]
-    [string]$Version,
+    [ValidateSet('0.0.8.1')][string]$Version = '0.0.8.1',
 
     [string]$Configuration = "Release",
     [string]$Platform = "x64",
@@ -120,6 +119,8 @@ foreach ($file in $payloadFiles) {
     Test-Signed -FilePath (Join-Path $buildDir $file)
 }
 Test-Signed -FilePath $setupPath
+$hash = (Get-FileHash -LiteralPath $setupPath -Algorithm SHA256).Hash.ToLowerInvariant()
+"$hash  $([IO.Path]::GetFileName($setupPath))" | Set-Content -LiteralPath "$setupPath.sha256" -Encoding ascii
 
 Write-Host "Signed release asset:"
 Write-Host $setupPath

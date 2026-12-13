@@ -4,6 +4,7 @@
 #include <string>
 #include <unordered_map>
 #include <vector>
+#include "AndroidRomajiPolicy.h"
 
 class RomajiKanaConverter
 {
@@ -32,6 +33,7 @@ public:
 private:
     std::unordered_map<std::wstring, MapEntry> m_romajiToKana;
     int m_maxKeyLength;
+    android_romaji::Flags m_androidFlags;
     std::filesystem::path m_loadedMapPath;
 
     static wchar_t ToHalfWidth(wchar_t ch);

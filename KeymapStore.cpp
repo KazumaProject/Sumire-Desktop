@@ -1451,6 +1451,9 @@ bool IsSupportedCommand(const std::wstring& command)
 {
     static const wchar_t* kSupportedCommands[] = {
         L"InsertCharacter",
+        L"ConvertToHiragana",
+        L"ConvertToFullKatakana",
+        L"ConvertToHalfWidth",
         L"Backspace",
         L"Delete",
         L"Cancel",
