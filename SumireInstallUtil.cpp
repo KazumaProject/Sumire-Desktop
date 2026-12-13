@@ -132,12 +132,20 @@ bool TryReplaceFile(const std::filesystem::path& sourceFile, const std::filesyst
         }
     }
 
-    const std::filesystem::path backupFile = targetFile.wstring() + L".old";
-    if (MoveFileExW(targetFile.c_str(), backupFile.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH))
+    std::filesystem::path backupFile = targetFile.wstring() + L".old";
+    if (GetFileAttributesW(backupFile.c_str()) != INVALID_FILE_ATTRIBUTES)
+    {
+        GUID guid{};
+        wchar_t suffix[40]{};
+        if (FAILED(CoCreateGuid(&guid)) || !StringFromGUID2(guid, suffix, ARRAYSIZE(suffix)))
+            return false;
+        backupFile += suffix;
+    }
+    if (MoveFileExW(targetFile.c_str(), backupFile.c_str(), MOVEFILE_WRITE_THROUGH))
     {
         if (CopyFileW(sourceFile.c_str(), targetFile.c_str(), FALSE))
         {
-            ScheduleDeleteOnReboot(backupFile);
+            if (!DeleteFileW(backupFile.c_str())) ScheduleDeleteOnReboot(backupFile);
             return true;
         }
 
@@ -475,7 +483,6 @@ bool ActivateTextServiceProfile()
         IID_ITfInputProcessorProfiles,
         reinterpret_cast<void**>(&profiles));
 
-    bool success = true;
     if (SUCCEEDED(hr) && profiles != nullptr)
     {
         profiles->EnableLanguageProfile(c_clsidTextService, TEXTSERVICE_LANGID, c_guidProfile, TRUE);
@@ -483,14 +490,26 @@ bool ActivateTextServiceProfile()
         profiles->Release();
     }
 
-    hr = profileMgr->ActivateProfile(
-        TF_PROFILETYPE_INPUTPROCESSOR,
-        TEXTSERVICE_LANGID,
-        c_clsidTextService,
-        c_guidProfile,
-        nullptr,
-        TF_IPPMF_ENABLEPROFILE | TF_IPPMF_DONTCARECURRENTINPUTLANGUAGE);
-    success = SUCCEEDED(hr);
+    ITfThreadMgr* threadMgr = nullptr;
+    hr = CoCreateInstance(CLSID_TF_ThreadMgr, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&threadMgr));
+    bool success = false;
+    if (SUCCEEDED(hr) && threadMgr != nullptr)
+    {
+        TfClientId clientId = TF_CLIENTID_NULL;
+        if (SUCCEEDED(threadMgr->Activate(&clientId)))
+        {
+            hr = profileMgr->ActivateProfile(
+                TF_PROFILETYPE_INPUTPROCESSOR, TEXTSERVICE_LANGID, c_clsidTextService, c_guidProfile,
+                nullptr, TF_IPPMF_FORPROCESS | TF_IPPMF_ENABLEPROFILE | TF_IPPMF_DONTCARECURRENTINPUTLANGUAGE);
+            TF_INPUTPROCESSORPROFILE profile{};
+            constexpr DWORD required = TF_IPP_FLAG_ENABLED | TF_IPP_FLAG_ACTIVE;
+            success = SUCCEEDED(hr) && SUCCEEDED(profileMgr->GetProfile(
+                TF_PROFILETYPE_INPUTPROCESSOR, TEXTSERVICE_LANGID, c_clsidTextService, c_guidProfile,
+                nullptr, &profile)) && (profile.dwFlags & required) == required;
+            threadMgr->Deactivate();
+        }
+        threadMgr->Release();
+    }
     profileMgr->Release();
 
     if (shouldUninitialize)

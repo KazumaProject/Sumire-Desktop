@@ -12,6 +12,8 @@ class LexiconRegistry
 public:
     void AddLexicon(const std::shared_ptr<ILexicon>& lexicon);
     void LookupPrefix(const std::wstring& reading, size_t start, std::vector<LexiconEntry>* out) const;
+    void LookupExternalPrefix(const std::wstring& reading, size_t start, std::vector<LexiconEntry>* out) const;
+    void LookupPrediction(const std::wstring& reading, std::vector<LexiconEntry>* out) const;
     void LookupExact(const std::wstring& reading, std::vector<LexiconEntry>* out) const;
 
 private:

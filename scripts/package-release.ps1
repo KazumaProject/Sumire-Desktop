@@ -1,10 +1,11 @@
 param(
-    [Parameter(Mandatory = $true)]
-    [string]$Version,
+    [ValidateSet('0.0.8.1')][string]$Version = '0.0.8.1',
 
     [string]$Configuration = "Release",
     [string]$Platform = "x64",
-    [string]$OutputDir = ""
+    [string]$OutputDir = "",
+    [string]$UtilityRuntimeDir = "",
+    [string]$UtilityNativeDir = ""
 )
 
 $ErrorActionPreference = "Stop"
@@ -157,6 +158,7 @@ $setupExe = Join-Path $resolvedOutputDir "$bundlePrefix-Setup.exe"
 if (Test-Path -LiteralPath $payloadStage) {
     Remove-Item -LiteralPath $payloadStage -Recurse -Force
 }
+if (Test-Path -LiteralPath "$setupExe.sha256") { Remove-Item -LiteralPath "$setupExe.sha256" -Force }
 if (Test-Path -LiteralPath $setupExe) {
     Remove-Item -LiteralPath $setupExe -Force
 }
@@ -167,7 +169,8 @@ $payloadFiles = @(
     "Sumite-Desktop.dll",
     "SumireSettings.exe",
     "SumireUninstaller.exe",
-    "SumireZenzService.exe"
+    "SumireZenzService.exe",
+    "SumireDesktopAi.exe"
 )
 
 foreach ($file in $payloadFiles) {
@@ -177,8 +180,27 @@ foreach ($file in $payloadFiles) {
 Copy-FileIfExists -Source (Join-Path $repoRoot "romaji-hiragana.tsv") -Destination $payloadStage
 Copy-DirectoryIfExists -Source (Join-Path $repoRoot "keymaps") -Destination (Join-Path $payloadStage "keymaps")
 Copy-DirectoryIfExists -Source (Join-Path $repoRoot "dictionaries") -Destination (Join-Path $payloadStage "dictionaries")
-Copy-FileIfExists -Source (Join-Path $buildDir "SumireInstaller.exe") -Destination $setupExe
-Write-EmbeddedPayload -SetupPath $setupExe -PayloadRoot $payloadStage
+if ($UtilityRuntimeDir) {
+    if (-not (Test-Path -LiteralPath (Join-Path $UtilityRuntimeDir 'bin/java.exe')) -or -not (Test-Path -LiteralPath (Join-Path $UtilityRuntimeDir 'legal'))) { throw 'Invalid private Java runtime; executable or legal notices missing.' }
+    $dest = Join-Path $payloadStage 'dictionaries/android-runtime/utility/jre'
+    if (Test-Path -LiteralPath $dest) { Remove-Item -LiteralPath $dest -Recurse -Force }
+    Copy-Item -LiteralPath $UtilityRuntimeDir -Destination $dest -Recurse -Force
+}
+if ($UtilityNativeDir) {
+    $dest = Join-Path $payloadStage 'dictionaries/android-runtime/utility'
+    Copy-FileIfExists -Source (Join-Path $UtilityNativeDir 'SumireUtility.exe') -Destination $dest
+    Copy-DirectoryIfExists -Source (Join-Path $UtilityNativeDir 'legal') -Destination (Join-Path $dest 'native-legal')
+}
+$temporarySetup = "$setupExe.partial"
+try {
+    Copy-FileIfExists -Source (Join-Path $buildDir "SumireInstaller.exe") -Destination $temporarySetup
+    Write-EmbeddedPayload -SetupPath $temporarySetup -PayloadRoot $payloadStage
+    Move-Item -LiteralPath $temporarySetup -Destination $setupExe -Force
+    $hash = (Get-FileHash -LiteralPath $setupExe -Algorithm SHA256).Hash.ToLowerInvariant()
+    "$hash  $([IO.Path]::GetFileName($setupExe))" | Set-Content -LiteralPath "$setupExe.sha256" -Encoding ascii
+} finally {
+    if (Test-Path -LiteralPath $temporarySetup) { Remove-Item -LiteralPath $temporarySetup -Force }
+}
 Remove-Item -LiteralPath $payloadStage -Recurse -Force
 
 Write-Host "Created release asset:"

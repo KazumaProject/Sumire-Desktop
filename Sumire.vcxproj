@@ -86,8 +86,9 @@
   <ItemDefinitionGroup Condition="'$(Configuration)|$(Platform)'=='Debug|Win32'">
     <ClCompile>
       <Optimization>Disabled</Optimization>
-      <PreprocessorDefinitions>WIN32;_DEBUG;_WINDOWS;%(PreprocessorDefinitions)</PreprocessorDefinitions>
+      <PreprocessorDefinitions>NOMINMAX;WIN32;_DEBUG;_WINDOWS;%(PreprocessorDefinitions)</PreprocessorDefinitions>
       <LanguageStandard>stdcpp17</LanguageStandard>
+      <AdditionalOptions>/utf-8 %(AdditionalOptions)</AdditionalOptions>
       <MinimalRebuild>true</MinimalRebuild>
       <BasicRuntimeChecks>EnableFastChecks</BasicRuntimeChecks>
       <RuntimeLibrary>MultiThreaded</RuntimeLibrary>
@@ -105,8 +106,9 @@
   <ItemDefinitionGroup Condition="'$(Configuration)|$(Platform)'=='Debug|x64'">
     <ClCompile>
       <Optimization>Disabled</Optimization>
-      <PreprocessorDefinitions>WIN32;_DEBUG;_WINDOWS;%(PreprocessorDefinitions)</PreprocessorDefinitions>
+      <PreprocessorDefinitions>NOMINMAX;WIN32;_DEBUG;_WINDOWS;%(PreprocessorDefinitions)</PreprocessorDefinitions>
       <LanguageStandard>stdcpp17</LanguageStandard>
+      <AdditionalOptions>/utf-8 %(AdditionalOptions)</AdditionalOptions>
       <BasicRuntimeChecks>EnableFastChecks</BasicRuntimeChecks>
       <RuntimeLibrary>MultiThreadedDebug</RuntimeLibrary>
       <PrecompiledHeader>
@@ -122,8 +124,9 @@
   </ItemDefinitionGroup>
   <ItemDefinitionGroup Condition="'$(Configuration)|$(Platform)'=='Release|Win32'">
     <ClCompile>
-      <PreprocessorDefinitions>WIN32;NDEBUG;_WINDOWS;%(PreprocessorDefinitions)</PreprocessorDefinitions>
+      <PreprocessorDefinitions>NOMINMAX;WIN32;NDEBUG;_WINDOWS;%(PreprocessorDefinitions)</PreprocessorDefinitions>
       <LanguageStandard>stdcpp17</LanguageStandard>
+      <AdditionalOptions>/utf-8 %(AdditionalOptions)</AdditionalOptions>
       <RuntimeLibrary>MultiThreaded</RuntimeLibrary>
       <PrecompiledHeader />
       <WarningLevel>Level3</WarningLevel>
@@ -140,9 +143,10 @@
   </ItemDefinitionGroup>
   <ItemDefinitionGroup Condition="'$(Configuration)|$(Platform)'=='Release|x64'">
     <ClCompile>
-      <PreprocessorDefinitions>WIN32;NDEBUG;_WINDOWS;%(PreprocessorDefinitions)</PreprocessorDefinitions>
+      <PreprocessorDefinitions>NOMINMAX;WIN32;NDEBUG;_WINDOWS;%(PreprocessorDefinitions)</PreprocessorDefinitions>
       <LanguageStandard>stdcpp17</LanguageStandard>
-      <RuntimeLibrary>MultiThreadedDLL</RuntimeLibrary>
+      <AdditionalOptions>/utf-8 %(AdditionalOptions)</AdditionalOptions>
+      <RuntimeLibrary>MultiThreaded</RuntimeLibrary>
       <PrecompiledHeader>
       </PrecompiledHeader>
       <WarningLevel>Level3</WarningLevel>
@@ -158,6 +162,20 @@
     </Link>
   </ItemDefinitionGroup>
   <ItemGroup>
+    <ClCompile Include="AndroidEngine.cpp" />
+    <ClCompile Include="AndroidExtras.cpp" />
+    <ClCompile Include="AndroidLearning.cpp" />
+    <ClCompile Include="AndroidUserDictionary.cpp" />
+    <ClCompile Include="AndroidUtility.cpp" />
+    <ClCompile Include="AndroidNativeUtility.cpp" />
+    <ClCompile Include="AndroidAi.cpp" />
+    <ClCompile Include="AndroidNgWords.cpp" />
+    <ClCompile Include="AndroidEnglishGrammar.cpp" />
+    <ClCompile Include="android-native\converter_native.cpp" />
+    <ClCompile Include="android-native\louds_native.cpp" />
+    <ClCompile Include="android-native\session_native.cpp" />
+    <ClCompile Include="android-native\system_ngram_native.cpp" />
+    <ClCompile Include="android-native\kana_typo_neon.cpp" />
     <ClCompile Include="BuiltInSystemLexicon.cpp" />
     <ClCompile Include="CandidateList.cpp" />
     <ClCompile Include="CandidateWindow.cpp" />
@@ -195,9 +213,35 @@
     <ClCompile Include="ZenzClient.cpp" />
   </ItemGroup>
   <ItemGroup>
+    <ClInclude Include="AndroidEngine.h" />
+    <ClInclude Include="AndroidExtras.h" />
+    <ClInclude Include="AndroidTypoVerifier.h" />
+    <ClInclude Include="AndroidTypoDecoder.h" />
+    <ClInclude Include="AndroidLayer2.h" />
+    <ClInclude Include="AndroidLayer2Merge.h" />
+    <ClInclude Include="AndroidJointPool.h" />
+    <ClInclude Include="AndroidFusion.h" />
+    <ClInclude Include="AndroidBigramRank.h" />
+    <ClInclude Include="AndroidSavedOrder.h" />
+    <ClInclude Include="AndroidTailPrediction.h" />
+    <ClInclude Include="AndroidTailData.inc" />
+    <ClInclude Include="AndroidDakutenRescue.h" />
+    <ClInclude Include="AndroidLearningEligibility.h" />
+    <ClInclude Include="AndroidDateCandidates.h" />
+    <ClInclude Include="AndroidNumeralCandidates.h" />
+    <ClInclude Include="AndroidNumberReading.h" />
+    <ClInclude Include="DeferredRequestScope.h" />
+    <ClInclude Include="DeferredCandidateOrder.h" />
+    <ClInclude Include="AndroidLearning.h" />
+    <ClInclude Include="AndroidUtility.h" />
+    <ClInclude Include="AndroidNativeUtility.h" />
+    <ClInclude Include="AndroidAi.h" />
+    <ClInclude Include="AndroidNgWords.h" />
+    <ClInclude Include="AndroidEnglishGrammar.h" />
     <ClInclude Include="BuiltInSystemLexicon.h" />
     <ClInclude Include="CandidateList.h" />
     <ClInclude Include="CandidateWindow.h" />
+    <ClInclude Include="CandidateTheme.h" />
     <ClInclude Include="CompositionState.h" />
     <ClInclude Include="ComposingText.h" />
     <ClInclude Include="ConversionTypes.h" />
@@ -207,6 +251,7 @@
     <ClInclude Include="Globals.h" />
     <ClInclude Include="ILexicon.h" />
     <ClInclude Include="InputModeState.h" />
+    <ClInclude Include="JisKana.h" />
     <ClInclude Include="InputScopeEvaluator.h" />
     <ClInclude Include="KanaKanjiConverter.h" />
     <ClInclude Include="KeymapStore.h" />
@@ -217,7 +262,9 @@
     <ClInclude Include="PersonNameLexicon.h" />
     <ClInclude Include="Resource.h" />
     <ClInclude Include="RomajiKanaConverter.h" />
+    <ClInclude Include="AndroidRomajiPolicy.h" />
     <ClInclude Include="SumireSettingsStore.h" />
+    <ClInclude Include="WindowsTheme.h" />
     <ClInclude Include="SumireVersion.h" />
     <ClInclude Include="TextService.h" />
     <ClInclude Include="ZenzClient.h" />

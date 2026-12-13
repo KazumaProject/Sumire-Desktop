@@ -17,23 +17,19 @@ jobs:
         uses: actions/checkout@v4
         with:
           fetch-depth: 0
-          submodules: recursive
+          submodules: true
 
       - name: Setup MSBuild
         uses: microsoft/setup-msbuild@v2
 
-      - name: Build x64 Release
-        run: msbuild Sumire.sln /m /p:Configuration=Release /p:Platform=x64 /p:PlatformToolset=v143
+      - name: Build and test x64 Release
+        run: ./scripts/build-merged.ps1
         shell: pwsh
 
       - name: Package release assets
         run: |
-          ./scripts/package-release.ps1 `
-            -Version "${{ github.ref_name }}" `
-            -Platform "x64" `
-            -Configuration "Release" `
-            -OutputDir "$env:RUNNER_TEMP/sumire-release"
-
+          New-Item -ItemType Directory -Path "$env:RUNNER_TEMP/sumire-release" -Force | Out-Null
+          Copy-Item artifacts/*-Setup.exe "$env:RUNNER_TEMP/sumire-release/"
           $setupFiles = Get-ChildItem -LiteralPath "$env:RUNNER_TEMP/sumire-release" -Filter "*-Setup.exe" -File
           if ($setupFiles.Count -eq 0) {
             throw "No setup exe was created."
@@ -42,6 +38,8 @@ jobs:
           foreach ($setupFile in $setupFiles) {
             $zipPath = Join-Path $setupFile.DirectoryName "$($setupFile.BaseName).zip"
             Compress-Archive -LiteralPath $setupFile.FullName -DestinationPath $zipPath -Force
+            $hash = (Get-FileHash -LiteralPath $zipPath -Algorithm SHA256).Hash.ToLowerInvariant()
+            "$hash  $([IO.Path]::GetFileName($zipPath))" | Set-Content -LiteralPath "$zipPath.sha256" -Encoding ascii
           }
         shell: pwsh
 
@@ -50,4 +48,6 @@ jobs:
         with:
           files: |
             ${{ runner.temp }}/sumire-release/*-Setup.zip
+            ${{ runner.temp }}/sumire-release/*-Setup.zip.sha256
+          name: Sumire Desktop 0.0.8.1
           generate_release_notes: true

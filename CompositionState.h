@@ -1,9 +1,12 @@
-#pragma once
+﻿#pragma once
 
 #include <Windows.h>
 
 #include <string>
 #include <vector>
+#include <chrono>
+#include <cstdint>
+#include "DeferredRequestScope.h"
 
 #include "ConversionTypes.h"
 #include "ComposingText.h"
@@ -120,6 +123,7 @@ public:
 
     const std::vector<std::wstring>& GetCandidates() const;
     const std::vector<ConversionCandidate>& GetConversionCandidates() const;
+    const std::vector<Segment>& LearningSegments() const { return _conversionSession.segments; }
     const std::vector<CandidateItem>& GetCandidateItems() const;
     const std::vector<RechunkOption>& GetRechunkOptions() const;
     bool StartConversion(
@@ -128,7 +132,15 @@ public:
         const RomajiKanaConverter& converter,
         const std::wstring& leftContext = std::wstring(),
         bool liveConversionEnabled = false,
-        const std::vector<ConversionCandidate>& preferredCandidates = std::vector<ConversionCandidate>());
+        const std::vector<ConversionCandidate>& preferredCandidates = std::vector<ConversionCandidate>(),
+        bool allowAi = true,
+        const std::wstring& rightContext = {});
+    bool HasDeferredCandidates() const {return _deferred.id!=0;}
+    void CancelDeferredCandidates() { if(_deferred.token)_deferred.token->store(true,std::memory_order_relaxed); _deferred=DeferredConversion{}; }
+    bool RefreshDeferredCandidates(const KanaKanjiConverter&);
+    bool BeginZeroQuery(const std::vector<std::wstring>& candidates);
+    bool IsZeroQueryActive() const { return _zeroQueryActive; }
+    void FinishZeroQuery();
     void EnterCandidateSelecting();
     bool BeginSegmentSelection();
     bool BeginRechunkSelection(const RomajiKanaConverter& converter);
@@ -197,10 +209,21 @@ private:
     std::vector<ConversionCandidate> _liveConversionCandidates;
     std::wstring _liveConversionReadingCache;
     bool _alphabeticPreeditActive;
+    bool _zeroQueryActive = false;
     LONG _rawCursor;
     LONG _caretPosition;
     LONG _preeditCursor;
     std::vector<LONG> _boundaries;
+    struct DeferredConversion {
+        std::uint64_t id=0;
+        DeferredRequestScope::Token token;
+        std::chrono::steady_clock::time_point deadline{};
+        std::wstring raw,reading,left,right,translationSource;
+        bool alphabetic=false;
+        std::vector<ConversionCandidate> rankSeed;
+    };
+    DeferredConversion _deferred;
+    bool AppendDeferredCandidate(const KanaKanjiConverter&,const std::wstring&);
     ConversionSession _conversionSession;
     CompositionPhase _phase;
 

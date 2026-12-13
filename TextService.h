@@ -99,7 +99,8 @@ public:
 
     // utility function for compartment
     BOOL    _IsKeyboardDisabled();
-    BOOL    _IsKeyboardOpen();
+    BOOL    _IsKeyboardOpen() const;
+    wchar_t _JisKanaCharacter(WPARAM key, LPARAM flags) const;
     HRESULT _SetKeyboardOpen(BOOL fOpen);
 
     // ★ LanguageBar からも使うコンパートメント更新ヘルパー（public にする）★
@@ -121,6 +122,8 @@ public:
     HRESULT _HandleArrowKey(TfEditCookie ec, ITfContext* pContext, WPARAM wParam);
     HRESULT _HandleShiftArrowKey(TfEditCookie ec, ITfContext* pContext, WPARAM wParam);
     HRESULT _HandleReturnKey(TfEditCookie ec, ITfContext* pContext);
+    HRESULT _HandleZeroQuery(TfEditCookie ec, ITfContext* pContext);
+    HRESULT _HandleEnglishGrammar(TfEditCookie ec, ITfContext* pContext);
     HRESULT _HandleSpaceKey(TfEditCookie ec, ITfContext* pContext);
     HRESULT _HandleBackspaceKey(TfEditCookie ec, ITfContext* pContext);
     HRESULT _HandleDeleteKey(TfEditCookie ec, ITfContext* pContext);
@@ -133,6 +136,7 @@ public:
     HRESULT _SelectFirstCandidate(TfEditCookie ec, ITfContext* pContext);
     HRESULT _SelectLastCandidate(TfEditCookie ec, ITfContext* pContext);
     HRESULT _CommitCurrentCandidate(TfEditCookie ec, ITfContext* pContext);
+    void _LearnExplicitCommit(TfEditCookie ec, bool explicitChoice);
     HRESULT _CancelConversion(TfEditCookie ec, ITfContext* pContext);
     HRESULT _ShowCandidateList(TfEditCookie ec, ITfContext* pContext);
     void _CloseCandidateList();
@@ -181,13 +185,17 @@ public:
     void _MarkInternalEdit();
     InputMode _GetCompositionInputMode() const;
     void _ApplyCompletedLiveConversionPreview();
+    void _PollDeferredCandidates();
+    bool _EnsureConverter();
+    void _ArmDeferredCandidateRefresh();
+    void _CancelDeferredCandidateRefresh();
     void _PaintLiveConversionSourceView(HDC hdc, const RECT& bounds) const;
     void _UpdateLiveConversionSourceViewFromRect(const RECT& rc);
 
 private:
     BOOL _InitLiveConversionAsync();
     void _UninitLiveConversionAsync();
-    void _QueueLiveConversionRequest(const std::wstring& reading, const std::wstring& leftContext);
+    void _QueueLiveConversionRequest(const std::wstring& reading, const std::wstring& leftContext,const std::wstring& rightContext);
     void _CancelLiveConversionRequests();
     bool _CanUseLiveConversionPreview() const;
     BOOL _InitLiveConversionSourceView();
@@ -196,7 +204,8 @@ private:
     void _RequestLiveConversionSourceViewUpdate(ITfContext* pContext, ITfRange* pRangeComposition);
     bool _IsLiveConversionBusyForCurrentReading(const std::wstring& reading);
     std::wstring _GetLeftContextText(TfEditCookie ec, ITfRange* pRangeComposition) const;
-    void _ReloadSettings();
+    std::wstring _GetRightContextText(TfEditCookie ec, ITfRange* pRangeComposition) const;
+    void _ReloadSettings(bool initializeConverter = false);
 
     // initialize and uninitialize ThreadMgrEventSink.
     BOOL _InitThreadMgrEventSink();
@@ -267,15 +276,20 @@ private:
     ComposingText       _composingText;
     InputModeState      _inputModeState;
     InputScopeEvaluator _inputScopeEvaluator;
-    KanaKanjiConverter  _kanaKanjiConverter;
+    std::wstring _converterSettingsSignature;
+    std::unique_ptr<KanaKanjiConverter> _kanaKanjiConverter;
     RomajiKanaConverter _romajiConverter;
     BOOL _liveConversionEnabled;
     BOOL _liveConversionSourceViewEnabled;
     int _candidatePageSize;
     BOOL _pendingAlphabeticShift;
+    bool _jisKana = false;
+    bool _jisKanaDefault = false;
+    bool _explicitKana = false;
     HWND _liveConversionWindow;
     HWND _liveConversionSourceViewWindow;
     std::thread _liveConversionWorker;
+    std::shared_ptr<const KanaKanjiConverter> _liveConversionConverter; // immutable generation snapshot; guarded by _liveConversionMutex
     std::mutex _liveConversionMutex;
     std::condition_variable _liveConversionCv;
     bool _liveConversionWorkerRunning;
@@ -283,23 +297,26 @@ private:
     int _liveConversionActiveJobs;
     std::wstring _liveConversionPendingReading;
     std::wstring _liveConversionPendingLeftContext;
+    std::wstring _liveConversionPendingRightContext;
     std::wstring _liveConversionLatestRequestedReading;
     std::wstring _liveConversionLatestRequestedLeftContext;
+    std::wstring _liveConversionLatestRequestedRightContext;
     std::chrono::steady_clock::time_point _liveConversionLatestRequestedAt;
     std::wstring _liveConversionCompletedReading;
     std::wstring _liveConversionCompletedLeftContext;
+    std::wstring _liveConversionCompletedRightContext;
     std::vector<ConversionCandidate> _liveConversionCompletedCandidates;
     std::uint64_t _liveConversionLatestRequestedVersion;
     std::uint64_t _liveConversionCompletedVersion;
     bool _liveConversionCompletedIsFinal;
     std::wstring _liveZenzCandidateReading;
     std::wstring _liveZenzCandidateLeftContext;
+    std::wstring _liveZenzCandidateRightContext;
     std::wstring _liveZenzCandidateSurface;
     std::uint64_t _liveZenzCandidateVersion;
     bool _liveZenzCandidateHasFinal;
     std::wstring _liveConversionSourceViewText;
     bool _liveConversionSourceViewBusy;
-    std::wstring _converterSettingsSignature;
     SumireKeymap::RuntimeKeymap _keymap;
 
     // 現在の composition セッション段階

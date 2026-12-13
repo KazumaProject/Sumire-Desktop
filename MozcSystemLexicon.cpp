@@ -3,7 +3,14 @@
 #ifndef NOMINMAX
 #define NOMINMAX
 #endif
+#ifdef _WIN32
 #include <Windows.h>
+#else
+#include <codecvt>
+#include <locale>
+#endif
+#include <mutex>
+#include <cwchar>
 
 #include <algorithm>
 #include <charconv>
@@ -26,6 +33,7 @@ std::wstring Utf8ToWide(const std::string& value)
         return L"";
     }
 
+#ifdef _WIN32
     const int required = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, value.data(), static_cast<int>(value.size()), nullptr, 0);
     if (required <= 0)
     {
@@ -40,6 +48,9 @@ std::wstring Utf8ToWide(const std::string& value)
     }
 
     return result;
+#else
+    return std::wstring_convert<std::codecvt_utf8_utf16<wchar_t>>().from_bytes(value);
+#endif
 }
 
 std::wstring U16ToWide(const std::u16string& value)
@@ -258,6 +269,9 @@ public:
         {
             throw std::runtime_error("MozcSystemLexicon: bit vector size mismatch");
         }
+        _prefix.assign(_words.size() + 1, 0);
+        for (size_t i = 0; i < _words.size(); ++i)
+            _prefix[i + 1] = _prefix[i] + Popcount64(_words[i]);
     }
 
 private:
@@ -278,11 +292,7 @@ private:
         const size_t fullWords = index >> 6;
         const size_t bitInWord = index & 63;
 
-        int count = 0;
-        for (size_t word = 0; word < fullWords; ++word)
-        {
-            count += Popcount64(_words[word]);
-        }
+        int count = _prefix[fullWords];
 
         const std::uint64_t mask = (bitInWord == 63) ? ~0ULL : ((1ULL << (bitInWord + 1)) - 1ULL);
         count += Popcount64(_words[fullWords] & mask);
@@ -296,46 +306,59 @@ private:
             return -1;
         }
 
-        int count = 0;
-        for (size_t index = 0; index < _nbits; ++index)
+        if (_nbits == 0) return -1;
+        auto countThrough = [this, value](size_t pos) {
+            const int ones = rank1Internal(pos);
+            return value ? ones : static_cast<int>(pos + 1) - ones;
+        };
+        if (countThrough(_nbits - 1) < ordinal) return -1;
+        size_t lo = 0, hi = _nbits - 1;
+        while (lo < hi)
         {
-            if (get(index) == value)
-            {
-                ++count;
-                if (count == ordinal)
-                {
-                    return static_cast<int>(index);
-                }
-            }
+            const size_t mid = lo + (hi - lo) / 2;
+            if (countThrough(mid) >= ordinal) hi = mid;
+            else lo = mid + 1;
         }
-
-        return -1;
+        return static_cast<int>(lo);
     }
 
     size_t _nbits = 0;
     std::vector<std::uint64_t> _words;
+    std::vector<int> _prefix;
 };
 
 void ReadU64(std::istream& input, std::uint64_t* value)
 {
-    input.read(reinterpret_cast<char*>(value), sizeof(*value));
+    if (!input.read(reinterpret_cast<char*>(value), sizeof(*value))) throw std::runtime_error("MozcSystemLexicon: truncated header");
 }
 
 void ReadU32(std::istream& input, std::uint32_t* value)
 {
-    input.read(reinterpret_cast<char*>(value), sizeof(*value));
+    if (!input.read(reinterpret_cast<char*>(value), sizeof(*value))) throw std::runtime_error("MozcSystemLexicon: truncated header");
 }
 
 void ReadI32(std::istream& input, std::int32_t* value)
 {
-    input.read(reinterpret_cast<char*>(value), sizeof(*value));
+    if (!input.read(reinterpret_cast<char*>(value), sizeof(*value))) throw std::runtime_error("MozcSystemLexicon: truncated header");
 }
 
 void ReadU16(std::istream& input, std::uint16_t* value)
 {
-    input.read(reinterpret_cast<char*>(value), sizeof(*value));
+    if (!input.read(reinterpret_cast<char*>(value), sizeof(*value))) throw std::runtime_error("MozcSystemLexicon: truncated header");
 }
 
+void CheckArray(std::istream& input, uint64_t count, size_t elementSize)
+{
+    const auto begin=input.tellg();
+    if(begin<0 || count>30000000) throw std::runtime_error("MozcSystemLexicon: invalid array count");
+    input.seekg(0,std::ios::end);const auto end=input.tellg();input.seekg(begin);
+    if(!input || end<begin || count>static_cast<uint64_t>(end-begin)/elementSize) throw std::runtime_error("MozcSystemLexicon: truncated array");
+}
+template<class T> void ReadArray(std::istream& input, std::vector<T>& out,uint64_t count)
+{
+    CheckArray(input,count,sizeof(T));out.resize(static_cast<size_t>(count));
+    if(count&&!input.read(reinterpret_cast<char*>(out.data()),static_cast<std::streamsize>(count*sizeof(T)))) throw std::runtime_error("MozcSystemLexicon: truncated array");
+}
 BitVector ReadBitVector(std::istream& input)
 {
     std::uint64_t nbits = 0;
@@ -344,12 +367,10 @@ BitVector ReadBitVector(std::istream& input)
     std::uint64_t wordCount = 0;
     ReadU64(input, &wordCount);
 
-    std::vector<std::uint64_t> words(static_cast<size_t>(wordCount));
-    if (wordCount > 0)
-    {
-        input.read(reinterpret_cast<char*>(words.data()), static_cast<std::streamsize>(wordCount * sizeof(std::uint64_t)));
-    }
-
+    if(nbits==0 || nbits>100000000 || wordCount!=(nbits+63)/64) throw std::runtime_error("MozcSystemLexicon: invalid bit vector");
+    std::vector<std::uint64_t> words;
+    ReadArray(input,words,wordCount);
+    if(nbits%64 && (words.back()>>(nbits%64))) throw std::runtime_error("MozcSystemLexicon: nonzero bit padding");
     BitVector bitVector;
     bitVector.assignFromWords(static_cast<size_t>(nbits), std::move(words));
     return bitVector;
@@ -379,43 +400,28 @@ public:
         TokenArray result;
 
         std::uint32_t count = 0;
-        ReadU32(input, &count);
-        result._posIndex.resize(count);
-        if (count > 0)
-        {
-            input.read(reinterpret_cast<char*>(result._posIndex.data()), static_cast<std::streamsize>(count * sizeof(std::uint16_t)));
-        }
-
-        ReadU32(input, &count);
-        result._wordCost.resize(count);
-        if (count > 0)
-        {
-            input.read(reinterpret_cast<char*>(result._wordCost.data()), static_cast<std::streamsize>(count * sizeof(std::int16_t)));
-        }
-
-        ReadU32(input, &count);
-        result._nodeIndex.resize(count);
-        if (count > 0)
-        {
-            input.read(reinterpret_cast<char*>(result._nodeIndex.data()), static_cast<std::streamsize>(count * sizeof(std::int32_t)));
-        }
-
+        ReadU32(input, &count);ReadArray(input,result._posIndex,count);
+        ReadU32(input, &count);ReadArray(input,result._wordCost,count);
+        ReadU32(input, &count);ReadArray(input,result._nodeIndex,count);
         result._postingsBits = ReadBitVector(input);
+        if(result._posIndex.empty()||result._posIndex.size()!=result._wordCost.size()||result._posIndex.size()!=result._nodeIndex.size()||result._postingsBits.rank1(static_cast<int>(result._postingsBits.size())-1)!=static_cast<int>(result._posIndex.size())) throw std::runtime_error("MozcSystemLexicon: inconsistent token arrays");
         return result;
     }
 
     std::vector<TokenEntry> GetTokensForTermId(std::int32_t termId) const
     {
+        if(termId<0 || termId>static_cast<int>(_postingsBits.size())-2) return {};
         const int p0 = _postingsBits.select0(termId + 1);
         const int p1 = _postingsBits.select0(termId + 2);
-        if (p0 < 0 || p1 < 0)
+        if (p0 < 0)
         {
             return {};
         }
 
         const int begin = _postingsBits.rank1(p0);
-        const int end = _postingsBits.rank1(p1);
+        const int end = p1 < 0 ? static_cast<int>(_posIndex.size()) : _postingsBits.rank1(p1);
 
+        if(begin<0||end<begin||static_cast<size_t>(end)>_posIndex.size()) return {};
         std::vector<TokenEntry> result;
         result.reserve(static_cast<size_t>(std::max(0, end - begin)));
         for (int index = begin; index < end; ++index)
@@ -450,15 +456,8 @@ struct PosTable
         std::uint32_t count = 0;
         ReadU32(input, &count);
 
-        result.leftIds.resize(count);
-        result.rightIds.resize(count);
-
-        if (count > 0)
-        {
-            input.read(reinterpret_cast<char*>(result.leftIds.data()), static_cast<std::streamsize>(count * sizeof(std::int16_t)));
-            input.read(reinterpret_cast<char*>(result.rightIds.data()), static_cast<std::streamsize>(count * sizeof(std::int16_t)));
-        }
-
+        if(!count||count>65536) throw std::runtime_error("MozcSystemLexicon: invalid POS count");
+        ReadArray(input,result.leftIds,count);ReadArray(input,result.rightIds,count);
         return result;
     }
 
@@ -493,6 +492,8 @@ struct LoudsWithTermIdData
 
         std::uint64_t labelCount = 0;
         ReadU64(input, &labelCount);
+        CheckArray(input,labelCount,sizeof(uint16_t));
+        if(result.lbs.size()!=result.isLeaf.size()||labelCount!=static_cast<uint64_t>(result.lbs.rank1(static_cast<int>(result.lbs.size())-1))+1) throw std::runtime_error("MozcSystemLexicon: invalid yomi labels");
         result.labels.resize(static_cast<size_t>(labelCount));
         for (size_t i = 0; i < static_cast<size_t>(labelCount); ++i)
         {
@@ -503,10 +504,13 @@ struct LoudsWithTermIdData
 
         std::uint64_t termCount = 0;
         ReadU64(input, &termCount);
+        CheckArray(input,termCount,sizeof(int32_t));
+        if(termCount+1!=labelCount) throw std::runtime_error("MozcSystemLexicon: invalid term count");
         result.termIdByNodeId.resize(static_cast<size_t>(termCount));
         for (size_t i = 0; i < static_cast<size_t>(termCount); ++i)
         {
             ReadI32(input, &result.termIdByNodeId[i]);
+            if(result.termIdByNodeId[i]<-1||result.termIdByNodeId[i]>=static_cast<int32_t>(termCount)) throw std::runtime_error("MozcSystemLexicon: invalid term ID");
         }
 
         return result;
@@ -563,6 +567,37 @@ public:
             }
         }
 
+        return result;
+    }
+
+    // Bounded breadth-first traversal, prioritizing shorter completions.
+    std::vector<std::u16string> Predict(const std::u16string& prefix) const
+    {
+        std::vector<std::u16string> result;
+        if (prefix.size() < 2 || prefix.size() > 32) return result;
+        int position = 0;
+        for (char16_t ch : prefix) { position = Traverse(position, ch); if (position < 0) return result; }
+        std::vector<std::pair<int, std::u16string>> queue{{position, prefix}};
+        for (size_t i = 0; i < queue.size() && i < 256 && result.size() < 24; ++i)
+        {
+            const auto current = queue[i];
+            if (current.second.size() >= prefix.size() + 5) continue;
+            int child = FirstChild(current.first);
+            while (child >= 0 && child < static_cast<int>(_lbs.size()) && _lbs.get(child) && queue.size() < 256)
+            {
+                const int label = _lbs.rank1(child);
+                if (label >= 0 && label < static_cast<int>(_labels.size()))
+                {
+                    auto key = current.second;
+                    key.push_back(_labels[label]);
+                    const int node = NodeIdFromPos(child);
+                    if (node >= 0 && node < static_cast<int>(_termIds.size()) && _termIds[node] >= 0 && result.size() < 24)
+                        result.push_back(key);
+                    queue.emplace_back(child, std::move(key));
+                }
+                ++child;
+            }
+        }
         return result;
     }
 
@@ -630,6 +665,8 @@ public:
 
         std::uint64_t labelCount = 0;
         ReadU64(input, &labelCount);
+        CheckArray(input,labelCount,sizeof(uint16_t));
+        if(result._lbs.size()!=result._isLeaf.size()||labelCount!=static_cast<uint64_t>(result._lbs.rank1(static_cast<int>(result._lbs.size())-1))+1) throw std::runtime_error("MozcSystemLexicon: invalid tango labels");
         result._labels.resize(static_cast<size_t>(labelCount));
         for (size_t i = 0; i < static_cast<size_t>(labelCount); ++i)
         {
@@ -660,7 +697,7 @@ public:
             }
 
             const char16_t ch = _labels[static_cast<size_t>(nodeId)];
-            if (ch != u' ')
+            if (nodeId > 1)
             {
                 result.push_back(ch);
             }
@@ -671,11 +708,10 @@ public:
             }
 
             const int rank0 = _lbs.rank0(current);
-            current = _lbs.select1(rank0);
-            if (current < 0)
-            {
-                break;
-            }
+            const int parent = _lbs.select1(rank0);
+            if (parent < 0) break;
+            if (parent >= current) return {};
+            current = parent;
         }
 
         std::reverse(result.begin(), result.end());
@@ -699,6 +735,7 @@ struct MozcSystemLexicon::Impl
         TokenArray tokenArray;
         PosTable posTable;
         mutable std::unordered_map<std::wstring, std::vector<LexiconEntry>> cache;
+        mutable std::mutex cacheMutex;
 
         BinaryDictionary(
             LoudsWithTermIdData data,
@@ -721,15 +758,17 @@ struct MozcSystemLexicon::Impl
     bool loaded = false;
 };
 
-MozcSystemLexicon::MozcSystemLexicon(const std::filesystem::path& directory)
-    : _impl(std::make_unique<Impl>())
+MozcSystemLexicon::MozcSystemLexicon(const std::filesystem::path& directory, DictionaryKind kind)
+    : _impl(std::make_unique<Impl>()), _kind(kind)
 {
     LoadDirectory(directory);
 }
 
+MozcSystemLexicon::~MozcSystemLexicon() = default;
+
 DictionaryKind MozcSystemLexicon::GetKind() const
 {
-    return DictionaryKind::System;
+    return _kind;
 }
 
 void MozcSystemLexicon::LookupPrefix(const std::wstring& reading, size_t start, std::vector<LexiconEntry>* out) const
@@ -747,6 +786,7 @@ void MozcSystemLexicon::LookupPrefix(const std::wstring& reading, size_t start, 
 
     if (_impl->binary)
     {
+        std::lock_guard<std::mutex> lock(_impl->binary->cacheMutex);
         const std::u16string remaining = WideToU16(reading.substr(start));
         const auto matches = _impl->binary->yomiTermReader.CommonPrefixSearch(remaining);
         for (const auto& match : matches)
@@ -770,7 +810,7 @@ void MozcSystemLexicon::LookupPrefix(const std::wstring& reading, size_t start, 
                     const auto lr = _impl->binary->posTable.GetLR(token.posIndex);
                     entry.leftId = lr.first;
                     entry.rightId = lr.second;
-                    entry.dictionaryKind = DictionaryKind::System;
+                    entry.dictionaryKind = _kind;
                     entry.sourceEntryId = static_cast<std::uint32_t>((static_cast<std::uint64_t>(match.second) << 16) | static_cast<std::uint64_t>(index));
 
                     if (token.nodeIndex == TokenArray::kHiraganaSentinel)
@@ -805,6 +845,7 @@ void MozcSystemLexicon::LookupPrefix(const std::wstring& reading, size_t start, 
                         return lhs.surface < rhs.surface;
                     });
 
+                if (_impl->binary->cache.size() >= 4096) _impl->binary->cache.clear();
                 cached = _impl->binary->cache.emplace(key, std::move(entries)).first;
             }
 
@@ -830,6 +871,21 @@ void MozcSystemLexicon::LookupPrefix(const std::wstring& reading, size_t start, 
         }
 
         out->insert(out->end(), it->second.begin(), it->second.end());
+    }
+}
+
+void MozcSystemLexicon::LookupPrediction(const std::wstring& reading, std::vector<LexiconEntry>* out) const
+{
+    if (!out) return;
+    out->clear();
+    if (!_impl->loaded || !_impl->binary) return;
+    const auto keys = _impl->binary->yomiTermReader.Predict(WideToU16(reading));
+    for (const auto& key : keys)
+    {
+        std::vector<LexiconEntry> entries;
+        LookupExact(U16ToWide(key), &entries);
+        if (entries.size() > 3) entries.resize(3);
+        out->insert(out->end(), entries.begin(), entries.end());
     }
 }
 
@@ -915,7 +971,7 @@ void MozcSystemLexicon::LoadDirectory(const std::filesystem::path& directory)
     for (int index = 0; index <= 9; ++index)
     {
         wchar_t fileName[32] = {};
-        swprintf_s(fileName, L"dictionary%02d.txt", index);
+        std::swprintf(fileName, sizeof(fileName) / sizeof(fileName[0]), L"dictionary%02d.txt", index);
 
         const std::filesystem::path filePath = directory / fileName;
         if (!PathExists(filePath))
@@ -962,7 +1018,7 @@ void MozcSystemLexicon::LoadDirectory(const std::filesystem::path& directory)
             entry.leftId = ParseIntField(leftField, "left_id");
             entry.rightId = ParseIntField(rightField, "right_id");
             entry.wordCost = ParseIntField(costField, "cost");
-            entry.dictionaryKind = DictionaryKind::System;
+            entry.dictionaryKind = _kind;
             entry.sourceEntryId = static_cast<std::uint32_t>(_impl->entriesByReading.size());
 
             if (entry.reading.empty() || entry.surface.empty())

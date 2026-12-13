@@ -13,9 +13,11 @@
 //
 //////////////////////////////////////////////////////////////////////
 
+#include <algorithm>
 #include "Globals.h"
 #include "TextService.h"
 #include "CandidateWindow.h"
+#include "CandidateTheme.h"
 #include "EditSession.h"
 #include "CandidateList.h"
 #define CAND_WIDTH     240
@@ -572,7 +574,7 @@ BOOL CCandidateWindow::_InitWindowClass()
     wc.hInstance = g_hInst;
     wc.hIcon = NULL;
     wc.hCursor = LoadCursor(NULL, IDC_ARROW);
-    wc.hbrBackground = (HBRUSH)GetStockObject(LTGRAY_BRUSH);
+    wc.hbrBackground = nullptr;
     wc.lpszMenuName = NULL;
     wc.lpszClassName = TEXT("TextServiceCandidateWindow");
 
@@ -609,7 +611,7 @@ BOOL CCandidateWindow::_Create()
     _hwnd = CreateWindowEx(WS_EX_TOPMOST | WS_EX_TOOLWINDOW,
                            (LPCTSTR)_atomWndClass,
                            TEXT("TextService Candidate Window"),
-                           WS_BORDER | WS_DISABLED | WS_POPUP,
+                           WS_DISABLED | WS_POPUP,
                            0, 0,
                            CAND_WIDTH, CAND_HEIGHT,
                            NULL,
@@ -986,10 +988,19 @@ LRESULT CALLBACK CCandidateWindow::_WindowProc(HWND hwnd, UINT uMsg, WPARAM wPar
             _SetThis(hwnd, lParam);
             return 0;
 
+        case WM_THEMECHANGED:
+        case WM_SETTINGCHANGE:
+        case WM_SYSCOLORCHANGE:
+            InvalidateRect(hwnd, nullptr, FALSE);
+            break;
+
         case WM_PAINT:
             hdc = BeginPaint(hwnd, &ps);
-            SetBkMode(hdc, TRANSPARENT);
             {
+                const auto palette = CandidateTheme::Current();
+                RECT rcClient;
+                GetClientRect(hwnd, &rcClient);
+                CandidateTheme::PaintBackground(hdc, rcClient, palette);
                 CCandidateWindow* pThis = _GetThis(hwnd);
                 if (pThis == NULL || pThis->_uCandList == 0)
                 {
@@ -997,16 +1008,12 @@ LRESULT CALLBACK CCandidateWindow::_WindowProc(HWND hwnd, UINT uMsg, WPARAM wPar
                 }
                 else
                 {
-                    RECT rcClient;
-                    GetClientRect(hwnd, &rcClient);
-                    FillRect(hdc, &rcClient, (HBRUSH)GetStockObject(WHITE_BRUSH));
-
                     const int itemHeight = 20;
                     UINT currentPage = 0;
                     const UINT pageSize = pThis->_GetPageSize();
                     pThis->GetCurrentPage(&currentPage);
                     const UINT pageStart = pThis->_arPageIndex[currentPage];
-                    const UINT pageEnd = min(pageStart + pageSize, pThis->_uCandList);
+                    const UINT pageEnd = std::min(pageStart + pageSize, pThis->_uCandList);
 
                     for (UINT i = pageStart; i < pageEnd; i++)
                     {
@@ -1016,16 +1023,25 @@ LRESULT CALLBACK CCandidateWindow::_WindowProc(HWND hwnd, UINT uMsg, WPARAM wPar
                             4 + static_cast<int>(row) * itemHeight,
                             rcClient.right - 4,
                             4 + static_cast<int>(row + 1) * itemHeight };
-                        if (i == pThis->_uSelection)
+                        const bool selected = i == pThis->_uSelection;
+                        SetTextColor(hdc, selected ? palette.selectedText : palette.text);
+                        if (selected)
                         {
-                            HBRUSH hBrush = CreateSolidBrush(RGB(220, 235, 255));
-                            FillRect(hdc, &rcItem, hBrush);
-                            DeleteObject(hBrush);
+                            const auto brush = static_cast<HBRUSH>(GetStockObject(DC_BRUSH));
+                            SetDCBrushColor(hdc, palette.selected);
+                            FillRect(hdc, &rcItem, brush);
+                            RECT marker = { rcItem.left, rcItem.top + 2, rcItem.left + 2, rcItem.bottom - 2 };
+                            SetDCBrushColor(hdc, palette.accent);
+                            FillRect(hdc, &marker, brush);
                         }
 
                         WCHAR szLine[256];
                         StringCchPrintf(szLine, ARRAYSIZE(szLine), L"%d. %s", i + 1, pThis->_arCandStr[i] ? pThis->_arCandStr[i] : L"");
-                        TextOut(hdc, rcItem.left + 4, rcItem.top + 2, szLine, lstrlen(szLine));
+                        for (auto* ch = szLine; *ch; ++ch)
+                            if (*ch == L'\r' || *ch == L'\n' || *ch == L'\t') *ch = L' ';
+                        rcItem.left += 4;
+                        rcItem.right -= 3;
+                        DrawTextW(hdc, szLine, -1, &rcItem, DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX | DT_END_ELLIPSIS);
                     }
 
                     WCHAR szPage[64];
@@ -1034,7 +1050,8 @@ LRESULT CALLBACK CCandidateWindow::_WindowProc(HWND hwnd, UINT uMsg, WPARAM wPar
                         ARRAYSIZE(szPage),
                         L"Page %u/%u",
                         currentPage + 1,
-                        max(1u, pThis->_uPageCnt));
+                        std::max(1u, pThis->_uPageCnt));
+                    SetTextColor(hdc, palette.secondary);
                     TextOut(hdc, 8, rcClient.bottom - itemHeight, szPage, lstrlen(szPage));
                 }
             }

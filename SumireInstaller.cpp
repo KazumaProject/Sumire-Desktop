@@ -1,8 +1,9 @@
-#include <windows.h>
+﻿#include <windows.h>
 #include <shellapi.h>
 #include <shlobj.h>
 #include <urlmon.h>
 
+#include <algorithm>
 #include <cstdint>
 #include <cstring>
 #include <ctime>
@@ -13,14 +14,15 @@
 #include <vector>
 
 #include "SumireInstallUtil.h"
+#include "PayloadFooter.h"
 
 namespace
 {
 constexpr wchar_t kWindowClassName[] = L"SumireInstallerWizard";
 constexpr UINT WM_SUMIRE_START_INSTALL = WM_APP + 0x210;
 
-constexpr wchar_t kDefaultZenzModelRepo[] = L"https://huggingface.co/Miwa-Keita/zenz-v3.1-small-gguf";
-constexpr wchar_t kDefaultZenzModelRelativePath[] = L"models\\zenz-v3.1-small-gguf\\ggml-model-Q5_K_M.gguf";
+constexpr wchar_t kDefaultZenzModelRepo[] = L"https://huggingface.co/Miwa-Keita/zenz-v3.2-xsmall-gguf";
+constexpr wchar_t kDefaultZenzModelRelativePath[] = L"models\\zenz-v3.2-xsmall-gguf\\ggml-model-Q5_K_M.gguf";
 constexpr wchar_t kSettingsShortcutFileName[] = L"Sumire Settings.lnk";
 constexpr wchar_t kUninstallShortcutFileName[] = L"Uninstall Sumire IME.lnk";
 constexpr char kEmbeddedPayloadMagic[] = "SUMIRE_PAYLOAD1";
@@ -50,10 +52,22 @@ enum ControlId
     IdCancel = 111,
     IdStatus = 112,
     IdDesktopSettingsShortcutCheck = 113,
+    IdLanguage = 114,
+};
+
+struct SetupText
+{
+    const wchar_t* ja = L"";
+    const wchar_t* en = L"";
+
+    const wchar_t* Get(bool english) const { return english ? en : ja; }
 };
 
 struct WizardState
 {
+    bool english = false;
+    SetupText error;
+    HFONT font = nullptr;
     WizardPage page = WizardPage::Welcome;
     bool installSucceeded = false;
     bool createStartMenuShortcuts = true;
@@ -83,6 +97,7 @@ struct WizardState
 struct InstallerOptions
 {
     bool silent = false;
+    bool preserveDesktopShortcut = false;
     bool allowModelDownloadDuringInstall = true;
     bool createStartMenuShortcuts = true;
     bool createDesktopSettingsShortcut = true;
@@ -91,6 +106,8 @@ struct InstallerOptions
 
 struct InstallOptions
 {
+    bool english = true;
+    bool preserveDesktopShortcut = false;
     std::filesystem::path installDirectory;
     bool createStartMenuShortcuts = true;
     bool createDesktopSettingsShortcut = true;
@@ -100,7 +117,7 @@ struct InstallOptions
 struct InstallResult
 {
     bool success = false;
-    std::wstring error;
+    SetupText error;
     std::filesystem::path installedSettingsPath;
 };
 
@@ -221,6 +238,7 @@ InstallerOptions ParseInstallerOptions()
 
     if (storeMode || options.silent)
     {
+        options.preserveDesktopShortcut = options.silent && options.createDesktopSettingsShortcut;
         options.createDesktopSettingsShortcut = false;
     }
 
@@ -271,25 +289,16 @@ bool Utf8ToWide(const std::string& value, std::wstring* result)
 
 bool IsSafeRelativePayloadPath(const std::filesystem::path& path)
 {
-    if (path.empty() || path.is_absolute())
+    // Windows drive-relative, rooted and ADS paths are not safe payload names.
+    if (path.empty() || path.has_root_path()) return false;
+    for (const auto& part : path)
     {
-        return false;
+        const auto name = part.wstring();
+        if (name.empty() || name == L"." || name == L".." ||
+            name.back() == L'.' || name.back() == L' ' ||
+            name.find_first_of(L"<>:\"|?*") != std::wstring::npos ||
+            std::any_of(name.begin(), name.end(), [](wchar_t c){ return c < 32; })) return false;
     }
-
-    const std::filesystem::path normalized = path.lexically_normal();
-    if (normalized.empty() || normalized.is_absolute())
-    {
-        return false;
-    }
-
-    for (const auto& part : normalized)
-    {
-        if (part == L"..")
-        {
-            return false;
-        }
-    }
-
     return true;
 }
 
@@ -297,7 +306,7 @@ bool LoadEmbeddedPayloadManifest(
     const std::filesystem::path& installerPath,
     std::vector<EmbeddedPayloadEntry>* entries,
     bool* payloadFound,
-    std::wstring* error)
+    SetupText* error)
 {
     if (entries == nullptr || payloadFound == nullptr)
     {
@@ -312,7 +321,7 @@ bool LoadEmbeddedPayloadManifest(
     {
         if (error != nullptr)
         {
-            *error = L"Failed to open the installer executable.";
+            *error = {L"インストーラーを開けませんでした。", L"Failed to open the installer executable."};
         }
         return false;
     }
@@ -323,12 +332,15 @@ bool LoadEmbeddedPayloadManifest(
     {
         if (error != nullptr)
         {
-            *error = L"Failed to determine the installer size.";
+            *error = {L"インストーラーのファイルサイズを取得できませんでした。", L"Failed to determine the installer size."};
         }
         return false;
     }
 
-    const std::uint64_t fileSize = static_cast<std::uint64_t>(fileSizeOffset);
+    const auto payloadEnd = sumire_payload::findEnd(input, static_cast<std::uint64_t>(fileSizeOffset));
+    if (!payloadEnd) return true;
+    const std::uint64_t fileSize = *payloadEnd;
+    input.clear();
     const std::size_t magicSize = sizeof(kEmbeddedPayloadMagic) - 1;
     const std::uint64_t footerSize = sizeof(std::uint64_t) + magicSize;
     if (fileSize < footerSize)
@@ -343,7 +355,7 @@ bool LoadEmbeddedPayloadManifest(
     {
         if (error != nullptr)
         {
-            *error = L"Failed to read the embedded installer payload.";
+            *error = {L"内蔵のインストールデータを読み込めませんでした。", L"Failed to read the embedded installer payload."};
         }
         return false;
     }
@@ -354,11 +366,11 @@ bool LoadEmbeddedPayloadManifest(
     }
 
     *payloadFound = true;
-    if (tableSize > fileSize - footerSize)
+    if (tableSize < 8 || tableSize > 64ull * 1024 * 1024 || tableSize > fileSize - footerSize)
     {
         if (error != nullptr)
         {
-            *error = L"The embedded installer payload is corrupted.";
+            *error = {L"インストールデータが破損しています。", L"The embedded installer payload is corrupted."};
         }
         return false;
     }
@@ -372,7 +384,7 @@ bool LoadEmbeddedPayloadManifest(
     {
         if (error != nullptr)
         {
-            *error = L"Failed to parse the embedded installer payload.";
+            *error = {L"インストールデータを解析できませんでした。", L"Failed to parse the embedded installer payload."};
         }
         return false;
     }
@@ -381,20 +393,26 @@ bool LoadEmbeddedPayloadManifest(
     {
         if (error != nullptr)
         {
-            *error = L"The embedded installer payload version is not supported.";
+            *error = {L"このバージョンのインストールデータには対応していません。", L"The embedded installer payload version is not supported."};
         }
         return false;
     }
 
+    if (entryCount > 100000 || entryCount > (tableSize - 8) / 21) {
+        if (error) *error = {L"インストールデータのファイル数が不正です。", L"Invalid embedded payload entry count."};
+        return false;
+    }
     entries->reserve(entryCount);
     for (std::uint32_t index = 0; index < entryCount; ++index)
     {
+        const auto entryStart = input.tellg();
+        if (entryStart < 0 || static_cast<uint64_t>(entryStart) > fileSize-footerSize || fileSize-footerSize-static_cast<uint64_t>(entryStart) < 21) return false;
         std::uint32_t pathSize = 0;
-        if (!ReadExact(input, &pathSize, sizeof(pathSize)) || pathSize == 0 || pathSize > 32768)
+        if (!ReadExact(input, &pathSize, sizeof(pathSize)) || pathSize == 0 || pathSize > 32768 || pathSize > fileSize-footerSize-static_cast<uint64_t>(entryStart)-20)
         {
             if (error != nullptr)
             {
-                *error = L"The embedded installer payload contains an invalid file path.";
+                *error = {L"インストールデータに不正なファイルパスがあります。", L"The embedded installer payload contains an invalid file path."};
             }
             return false;
         }
@@ -407,7 +425,7 @@ bool LoadEmbeddedPayloadManifest(
         {
             if (error != nullptr)
             {
-                *error = L"Failed to read the embedded installer payload entries.";
+                *error = {L"インストール対象のファイル一覧を読み込めませんでした。", L"Failed to read the embedded installer payload entries."};
             }
             return false;
         }
@@ -417,7 +435,7 @@ bool LoadEmbeddedPayloadManifest(
         {
             if (error != nullptr)
             {
-                *error = L"The embedded installer payload contains an invalid UTF-8 file path.";
+                *error = {L"インストールデータのファイルパスに不正な UTF-8 文字列があります。", L"The embedded installer payload contains an invalid UTF-8 file path."};
             }
             return false;
         }
@@ -430,7 +448,7 @@ bool LoadEmbeddedPayloadManifest(
         {
             if (error != nullptr)
             {
-                *error = L"The embedded installer payload contains an invalid file range.";
+                *error = {L"インストールデータ内のファイルの位置またはサイズが不正です。", L"The embedded installer payload contains an invalid file range."};
             }
             return false;
         }
@@ -438,13 +456,13 @@ bool LoadEmbeddedPayloadManifest(
         entries->push_back(std::move(entry));
     }
 
-    return true;
+    return input.tellg() == static_cast<std::streamoff>(fileSize - footerSize);
 }
 
 bool CopyEmbeddedPayload(
     const std::filesystem::path& installerPath,
     const std::filesystem::path& installDirectory,
-    std::wstring* error,
+    SetupText* error,
     bool* payloadFound)
 {
     std::vector<EmbeddedPayloadEntry> entries;
@@ -462,7 +480,7 @@ bool CopyEmbeddedPayload(
     {
         if (error != nullptr)
         {
-            *error = L"Failed to create the install directory.";
+            *error = {L"インストール先のフォルダーを作成できませんでした。", L"Failed to create the install directory."};
         }
         return false;
     }
@@ -472,7 +490,7 @@ bool CopyEmbeddedPayload(
     {
         if (error != nullptr)
         {
-            *error = L"Failed to reopen the installer executable.";
+            *error = {L"インストーラーを再度開けませんでした。", L"Failed to reopen the installer executable."};
         }
         return false;
     }
@@ -485,17 +503,43 @@ bool CopyEmbeddedPayload(
         {
             if (error != nullptr)
             {
-                *error = L"Failed to create an embedded payload subdirectory.";
+                *error = {L"インストール先にサブフォルダーを作成できませんでした。", L"Failed to create an embedded payload subdirectory."};
             }
             return false;
         }
 
+        struct StagedFile
+        {
+            std::filesystem::path path;
+            ~StagedFile()
+            {
+                if (!path.empty())
+                {
+                    DeleteFileW(path.c_str());
+                    RemoveDirectoryW(path.parent_path().c_str());
+                }
+            }
+        } staged;
         std::ofstream output(targetPath, std::ios::binary | std::ios::trunc);
+        if (!output && GetFileAttributesW(targetPath.c_str()) != INVALID_FILE_ATTRIBUTES)
+        {
+            GUID guid{};
+            wchar_t uniqueName[40]{};
+            if (SUCCEEDED(CoCreateGuid(&guid)) && StringFromGUID2(guid, uniqueName, ARRAYSIZE(uniqueName)))
+            {
+                const auto directory = targetPath.parent_path() / uniqueName;
+                if (CreateDirectoryW(directory.c_str(), nullptr))
+                {
+                    staged.path = directory / targetPath.filename();
+                    output.open(staged.path, std::ios::binary | std::ios::trunc);
+                }
+            }
+        }
         if (!output)
         {
             if (error != nullptr)
             {
-                *error = L"Failed to create a file from the embedded payload.";
+                *error = {L"インストール先にファイルを作成できませんでした。", L"Failed to create a file from the embedded payload."};
             }
             return false;
         }
@@ -511,7 +555,7 @@ bool CopyEmbeddedPayload(
             {
                 if (error != nullptr)
                 {
-                    *error = L"Failed while extracting the embedded payload.";
+                    *error = {L"インストールデータの展開中にエラーが発生しました。", L"Failed while extracting the embedded payload."};
                 }
                 return false;
             }
@@ -521,12 +565,20 @@ bool CopyEmbeddedPayload(
             {
                 if (error != nullptr)
                 {
-                    *error = L"Failed while writing an extracted payload file.";
+                    *error = {L"展開したファイルを書き込めませんでした。", L"Failed while writing an extracted payload file."};
                 }
                 return false;
             }
 
             remaining -= chunkSize;
+        }
+        output.close();
+        if (!output || (!staged.path.empty() &&
+            !SumireInstallUtil::CopyFileIntoDirectory(staged.path, targetPath.parent_path())))
+        {
+            if (error != nullptr)
+                *error = {L"インストール先のファイルを更新できませんでした。", L"Failed to update an installed file."};
+            return false;
         }
     }
 
@@ -585,12 +637,13 @@ std::filesystem::path FindFirstExistingFile(
 bool CopyPayloadFromDirectory(
     const std::filesystem::path& sourceDirectory,
     const std::filesystem::path& installDirectory,
-    std::wstring* error)
+    SetupText* error)
 {
     const std::filesystem::path dllPath = FindFirstExistingFile(sourceDirectory, {L"Sumite-Desktop.dll", L"TextService.dll"});
     const std::filesystem::path settingsPath = FindFirstExistingFile(sourceDirectory, {L"SumireSettings.exe"});
     const std::filesystem::path uninstallerPath = FindFirstExistingFile(sourceDirectory, {L"SumireUninstaller.exe"});
     const std::filesystem::path zenzServicePath = FindFirstExistingFile(sourceDirectory, {L"SumireZenzService.exe"});
+    const std::filesystem::path aiPath = FindFirstExistingFile(sourceDirectory,{L"SumireDesktopAi.exe"});
     const std::filesystem::path romajiMapPath = FindExistingPathUpTree(
         sourceDirectory,
         {std::filesystem::path(L"romaji-hiragana.tsv"),
@@ -609,7 +662,7 @@ bool CopyPayloadFromDirectory(
     {
         if (error != nullptr)
         {
-            *error = L"Required installer payload files were not found next to the installer.";
+            *error = {L"インストーラーと同じフォルダーに必要なファイルがありません。", L"Required installer payload files were not found next to the installer."};
         }
         return false;
     }
@@ -618,7 +671,7 @@ bool CopyPayloadFromDirectory(
     {
         if (error != nullptr)
         {
-            *error = L"Failed to create the install directory.";
+            *error = {L"インストール先のフォルダーを作成できませんでした。", L"Failed to create the install directory."};
         }
         return false;
     }
@@ -629,7 +682,7 @@ bool CopyPayloadFromDirectory(
     {
         if (error != nullptr)
         {
-            *error = L"Failed to copy the main install files.";
+            *error = {L"Sumire IME の本体ファイルをコピーできませんでした。", L"Failed to copy the main install files."};
         }
         return false;
     }
@@ -639,18 +692,22 @@ bool CopyPayloadFromDirectory(
     {
         if (error != nullptr)
         {
-            *error = L"Failed to copy SumireZenzService.exe.";
+            *error = {L"SumireZenzService.exe をコピーできませんでした。", L"Failed to copy SumireZenzService.exe."};
         }
         return false;
     }
 
+    if (!aiPath.empty() && !SumireInstallUtil::CopyFileIntoDirectory(aiPath,installDirectory)) {
+        if(error) *error = {L"SumireDesktopAi.exe をコピーできませんでした。", L"Failed to copy SumireDesktopAi.exe."};
+        return false;
+    }
     if (!romajiMapPath.empty() &&
         std::filesystem::exists(romajiMapPath) &&
         !SumireInstallUtil::CopyFileIntoDirectory(romajiMapPath, installDirectory))
     {
         if (error != nullptr)
         {
-            *error = L"Failed to copy romaji-hiragana.tsv.";
+            *error = {L"romaji-hiragana.tsv をコピーできませんでした。", L"Failed to copy romaji-hiragana.tsv."};
         }
         return false;
     }
@@ -661,7 +718,7 @@ bool CopyPayloadFromDirectory(
     {
         if (error != nullptr)
         {
-            *error = L"Failed to copy the dictionaries directory.";
+            *error = {L"辞書フォルダーをコピーできませんでした。", L"Failed to copy the dictionaries directory."};
         }
         return false;
     }
@@ -672,7 +729,7 @@ bool CopyPayloadFromDirectory(
     {
         if (error != nullptr)
         {
-            *error = L"Failed to copy the keymaps directory.";
+            *error = {L"キーマップのフォルダーをコピーできませんでした。", L"Failed to copy the keymaps directory."};
         }
         return false;
     }
@@ -683,7 +740,7 @@ bool CopyPayloadFromDirectory(
     {
         if (error != nullptr)
         {
-            *error = L"Failed to copy the models directory.";
+            *error = {L"モデルのフォルダーをコピーできませんでした。", L"Failed to copy the models directory."};
         }
         return false;
     }
@@ -696,7 +753,7 @@ std::wstring BuildDefaultZenzModelDownloadUrl()
     return std::wstring(kDefaultZenzModelRepo) + L"/resolve/main/ggml-model-Q5_K_M.gguf?download=true";
 }
 
-bool DownloadDefaultZenzModel(const std::filesystem::path& installDirectory, std::wstring* error)
+bool DownloadDefaultZenzModel(const std::filesystem::path& installDirectory, SetupText* error)
 {
     const std::filesystem::path modelPath = installDirectory / kDefaultZenzModelRelativePath;
     std::error_code ec;
@@ -709,7 +766,7 @@ bool DownloadDefaultZenzModel(const std::filesystem::path& installDirectory, std
     {
         if (error != nullptr)
         {
-            *error = L"Failed to create the model directory.";
+            *error = {L"モデルの保存先フォルダーを作成できませんでした。", L"Failed to create the model directory."};
         }
         return false;
     }
@@ -725,7 +782,7 @@ bool DownloadDefaultZenzModel(const std::filesystem::path& installDirectory, std
         std::filesystem::remove(temporaryPath, ec);
         if (error != nullptr)
         {
-            *error = L"Failed to download the default zenz model.";
+            *error = {L"既定の zenz モデルをダウンロードできませんでした。", L"Failed to download the default zenz model."};
         }
         return false;
     }
@@ -735,7 +792,7 @@ bool DownloadDefaultZenzModel(const std::filesystem::path& installDirectory, std
         std::filesystem::remove(temporaryPath, ec);
         if (error != nullptr)
         {
-            *error = L"Failed to place the downloaded zenz model.";
+            *error = {L"ダウンロードした zenz モデルを保存できませんでした。", L"Failed to place the downloaded zenz model."};
         }
         return false;
     }
@@ -747,7 +804,9 @@ std::wstring BrowseForFolder(HWND owner, const std::wstring& currentPath)
 {
     BROWSEINFOW browseInfo = {};
     browseInfo.hwndOwner = owner;
-    browseInfo.lpszTitle = L"Choose the Sumire IME install folder.";
+    browseInfo.lpszTitle = GetWizardState(owner)->english
+        ? L"Choose the Sumire IME install folder."
+        : L"Sumire IME のインストール先を選択してください。";
     browseInfo.ulFlags = BIF_RETURNONLYFSDIRS | BIF_NEWDIALOGSTYLE;
     PIDLIST_ABSOLUTE itemIdList = SHBrowseForFolderW(&browseInfo);
     if (itemIdList == nullptr)
@@ -768,7 +827,7 @@ std::wstring BrowseForFolder(HWND owner, const std::wstring& currentPath)
 
 void SetVisible(HWND hwnd, bool visible)
 {
-    ShowWindow(hwnd, visible ? SW_SHOW : SW_HIDE);
+    ShowWindow(hwnd, visible ? SW_SHOWNA : SW_HIDE);
 }
 
 void UpdateWizardPage(HWND hwnd)
@@ -779,89 +838,98 @@ void UpdateWizardPage(HWND hwnd)
         return;
     }
 
+    const auto text = [state](const wchar_t* ja, const wchar_t* en) {
+        return state->english ? en : ja;
+    };
     const bool showOptions = state->page == WizardPage::Options;
-    const bool showLaunchSettings = state->page == WizardPage::Finish && state->installSucceeded;
+    const bool installing = state->page == WizardPage::Progress;
+    const bool finished = state->page == WizardPage::Finish;
+    const HWND language = GetDlgItem(hwnd, IdLanguage);
 
+    SetWindowTextW(hwnd, text(L"Sumire IME セットアップ", L"Sumire IME Setup"));
+    SetWindowTextW(language, text(L"English", L"日本語"));
+    SetWindowTextW(state->backButton, text(L"戻る", L"< Back"));
+    SetWindowTextW(state->cancelButton, text(L"キャンセル", L"Cancel"));
+    SetWindowTextW(state->installPathLabel, text(L"インストール先", L"Install folder"));
+    SetWindowTextW(state->browseButton, text(L"参照…", L"Browse..."));
+    SetWindowTextW(state->startMenuShortcutCheck, text(
+        L"スタートメニューにショートカットを作成する", L"Create Start Menu shortcuts"));
+    SetWindowTextW(state->desktopSettingsShortcutCheck, text(
+        L"デスクトップに「Sumire 設定」のショートカットを作成する",
+        L"Create a desktop shortcut for Sumire Settings"));
+    SetWindowTextW(state->downloadModelCheck, text(
+        L"インストール時に既定の zenz モデルをダウンロードする",
+        L"Download the default zenz model during install"));
+    SetWindowTextW(state->launchSettingsCheck, text(
+        L"セットアップ終了後に「Sumire 設定」を開く", L"Open Sumire Settings after setup closes"));
+
+    SetVisible(language, !installing);
     SetVisible(state->installPathLabel, showOptions);
     SetVisible(state->installPathEdit, showOptions);
     SetVisible(state->browseButton, showOptions);
     SetVisible(state->startMenuShortcutCheck, showOptions);
     SetVisible(state->desktopSettingsShortcutCheck, showOptions);
     SetVisible(state->downloadModelCheck, showOptions && state->allowModelDownloadDuringInstall);
-    SetVisible(state->launchSettingsCheck, showLaunchSettings);
+    SetVisible(state->launchSettingsCheck, finished && state->installSucceeded);
+    SetVisible(state->cancelButton, !installing && !finished);
+    SetVisible(state->status, installing || (finished && !state->installSucceeded));
+    EnableWindow(state->backButton, showOptions);
+    EnableWindow(state->nextButton, !installing);
 
     switch (state->page)
     {
     case WizardPage::Welcome:
-        SetWindowTextW(state->title, L"Welcome to the Sumire IME Setup Wizard");
-        SetWindowTextW(
-            state->body,
+        SetWindowTextW(state->title, text(L"Sumire IME セットアップへようこそ",
+                                          L"Welcome to the Sumire IME Setup Wizard"));
+        SetWindowTextW(state->body, text(
+            L"このパソコンに Sumire IME をインストールします。\r\n\r\n"
+            L"「次へ」を押して、インストール先とショートカットを設定してください。",
             L"This wizard installs Sumire IME.\r\n\r\n"
-            L"Choose Next to configure the install directory and shortcut options.");
-        SetWindowTextW(state->nextButton, L"Next >");
-        EnableWindow(state->backButton, FALSE);
-        EnableWindow(state->nextButton, TRUE);
-        SetVisible(state->cancelButton, true);
-        SetWindowTextW(state->status, L"");
+            L"Choose Next to configure the install directory and shortcut options."));
+        SetWindowTextW(state->nextButton, text(L"次へ", L"Next >"));
         break;
 
     case WizardPage::Options:
-        SetWindowTextW(state->title, L"Install options");
-        if (state->allowModelDownloadDuringInstall)
-        {
-            SetWindowTextW(
-                state->body,
-                L"Choose where to install Sumire IME and whether to create shortcuts.\r\n"
-                L"You can also download the default zenz model during installation.");
-        }
-        else
-        {
-            SetWindowTextW(
-                state->body,
-                L"Choose where to install Sumire IME and whether to create shortcuts.\r\n"
-                L"This installer will not download the default zenz model during installation.");
-        }
-        SetWindowTextW(state->nextButton, L"Install");
-        EnableWindow(state->backButton, TRUE);
-        EnableWindow(state->nextButton, TRUE);
-        SetVisible(state->cancelButton, true);
-        SetWindowTextW(state->status, L"");
+        SetWindowTextW(state->title, text(L"インストールの設定", L"Install options"));
+        SetWindowTextW(state->body, state->allowModelDownloadDuringInstall
+            ? text(L"インストール先と、作成するショートカットを選んでください。\r\n"
+                   L"既定の zenz モデルも一緒にダウンロードできます。",
+                   L"Choose where to install Sumire IME and whether to create shortcuts.\r\n"
+                   L"You can also download the default zenz model during installation.")
+            : text(L"インストール先と、作成するショートカットを選んでください。\r\n"
+                   L"このモードでは既定の zenz モデルをダウンロードしません。",
+                   L"Choose where to install Sumire IME and whether to create shortcuts.\r\n"
+                   L"This installer will not download the default zenz model during installation."));
+        SetWindowTextW(state->nextButton, text(L"インストール", L"Install"));
         break;
 
     case WizardPage::Progress:
-        SetWindowTextW(state->title, L"Installing");
-        SetWindowTextW(
-            state->body,
-            L"Installing Sumire IME. Please wait until setup finishes.");
-        SetWindowTextW(state->nextButton, L"Next >");
-        EnableWindow(state->backButton, FALSE);
-        EnableWindow(state->nextButton, FALSE);
-        SetVisible(state->cancelButton, false);
+        SetWindowTextW(state->title, text(L"インストール中", L"Installing"));
+        SetWindowTextW(state->body, text(
+            L"Sumire IME をインストールしています。完了するまでお待ちください。",
+            L"Installing Sumire IME. Please wait until setup finishes."));
+        SetWindowTextW(state->nextButton, text(L"次へ", L"Next >"));
         break;
 
     case WizardPage::Finish:
         if (state->installSucceeded)
         {
-            SetWindowTextW(state->title, L"Setup complete");
-            SetWindowTextW(
-                state->body,
+            SetWindowTextW(state->title, text(L"インストールが完了しました", L"Setup complete"));
+            SetWindowTextW(state->body, text(
+                L"Sumire IME をインストールしました。\r\n"
+                L"IME が表示されない場合は、Windows からサインアウトして再度サインインしてください。",
                 L"Sumire IME was installed successfully.\r\n"
-                L"If needed, sign out and back in so Windows reloads the IME.");
-            SetWindowTextW(state->status, L"Setup completed successfully.");
+                L"If needed, sign out and back in so Windows reloads the IME."));
         }
         else
         {
-            SetWindowTextW(state->title, L"Setup failed");
-            SetWindowTextW(
-                state->body,
-                L"Setup could not finish.\r\n"
-                L"Review the error below and try again.");
+            SetWindowTextW(state->title, text(L"インストールに失敗しました", L"Setup failed"));
+            SetWindowTextW(state->body, text(
+                L"下のエラー内容を確認してから、もう一度お試しください。",
+                L"Setup could not finish.\r\nReview the error below and try again."));
+            SetWindowTextW(state->status, state->error.Get(state->english));
         }
-
-        SetWindowTextW(state->nextButton, L"Finish");
-        EnableWindow(state->backButton, FALSE);
-        EnableWindow(state->nextButton, TRUE);
-        SetVisible(state->cancelButton, false);
+        SetWindowTextW(state->nextButton, text(L"完了", L"Finish"));
         break;
     }
 }
@@ -904,7 +972,7 @@ InstallResult ExecuteInstall(const InstallOptions& options, HWND statusWindow)
 {
     InstallResult result;
 
-    SetInstallStatus(statusWindow, L"Starting setup...");
+    SetInstallStatus(statusWindow, options.english ? L"Starting setup..." : L"セットアップを開始しています…");
 
     const std::filesystem::path installerPath = SumireInstallUtil::GetExecutablePath();
     const std::filesystem::path sourceDirectory = SumireInstallUtil::GetExecutableDirectory();
@@ -917,14 +985,12 @@ InstallResult ExecuteInstall(const InstallOptions& options, HWND statusWindow)
         {L"Sumite-Desktop.dll", L"TextService.dll"});
     if (!existingInstalledDll.empty())
     {
-        SumireInstallUtil::StopProcessesByName(L"SumireZenzService.exe");
-        SumireInstallUtil::StopProcessesByName(L"ctfmon.exe");
         SumireInstallUtil::DeactivateTextServiceProfile();
         SumireInstallUtil::UnregisterTextServiceDll(existingInstalledDll);
     }
 
     SumireInstallUtil::StopProcessesByName(L"SumireZenzService.exe");
-    SumireInstallUtil::StopProcessesByName(L"ctfmon.exe");
+    SumireInstallUtil::StopProcessesByName(L"SumireDesktopAi.exe");
 
     bool hasEmbeddedPayload = false;
     bool success = CopyEmbeddedPayload(installerPath, installDirectory, &result.error, &hasEmbeddedPayload);
@@ -935,7 +1001,8 @@ InstallResult ExecuteInstall(const InstallOptions& options, HWND statusWindow)
 
     if (success && options.downloadModelDuringInstall)
     {
-        SetInstallStatus(statusWindow, L"Downloading the default zenz model...");
+        SetInstallStatus(statusWindow, options.english ? L"Downloading the default zenz model..."
+                                                       : L"既定の zenz モデルをダウンロードしています…");
         success = DownloadDefaultZenzModel(installDirectory, &result.error);
     }
 
@@ -948,19 +1015,19 @@ InstallResult ExecuteInstall(const InstallOptions& options, HWND statusWindow)
     if (success && (installedDll.empty() || !SumireInstallUtil::RegisterTextServiceDll(installedDll)))
     {
         success = false;
-        result.error = L"Failed to register the IME DLL.";
+        result.error = {L"IME の DLL を登録できませんでした。", L"Failed to register the IME DLL."};
     }
 
     if (success && !SumireInstallUtil::ActivateTextServiceProfile())
     {
         success = false;
-        result.error = L"Failed to activate the IME profile.";
+        result.error = {L"IME のプロファイルを有効にできませんでした。", L"Failed to activate the IME profile."};
     }
 
     if (success && !SumireInstallUtil::WriteInstallMetadata(installDirectory, installedUninstaller))
     {
         success = false;
-        result.error = L"Failed to write install metadata.";
+        result.error = {L"インストール情報を保存できませんでした。", L"Failed to write install metadata."};
     }
 
     if (success)
@@ -977,12 +1044,12 @@ InstallResult ExecuteInstall(const InstallOptions& options, HWND statusWindow)
             SumireInstallUtil::CreateShortcut(
                 startMenuSettingsShortcut,
                 installedSettings,
-                L"Open Sumire IME settings.",
+                options.english ? L"Open Sumire IME settings." : L"Sumire IME の設定を開きます。",
                 installedSettings);
             SumireInstallUtil::CreateShortcut(
                 startMenuUninstallShortcut,
                 installedUninstaller,
-                L"Uninstall Sumire IME.",
+                options.english ? L"Uninstall Sumire IME." : L"Sumire IME をアンインストールします。",
                 installedUninstaller);
         }
         else
@@ -996,18 +1063,18 @@ InstallResult ExecuteInstall(const InstallOptions& options, HWND statusWindow)
             SumireInstallUtil::CreateShortcut(
                 desktopSettingsShortcut,
                 installedSettings,
-                L"Open Sumire IME settings.",
+                options.english ? L"Open Sumire IME settings." : L"Sumire IME の設定を開きます。",
                 installedSettings);
         }
-        else
+        else if (!options.preserveDesktopShortcut)
         {
             SumireInstallUtil::RemoveShortcut(desktopSettingsShortcut);
         }
     }
 
-    if (!success && result.error.empty())
+    if (!success && result.error.en[0] == L'\0')
     {
-        result.error = L"Install failed. The IME DLL may still be in use. Sign out of Windows and try again.";
+        result.error = {L"IME の DLL が使用中の可能性があります。Windows からサインアウトし、サインインし直してから再試行してください。", L"Install failed. The IME DLL may still be in use. Sign out of Windows and try again."};
     }
 
     result.success = success;
@@ -1034,6 +1101,7 @@ void RunInstall(HWND hwnd)
         state->allowModelDownloadDuringInstall && IsChecked(state->downloadModelCheck);
 
     InstallOptions options;
+    options.english = state->english;
     options.installDirectory = std::filesystem::path(state->installDirectory);
     options.createStartMenuShortcuts = state->createStartMenuShortcuts;
     options.createDesktopSettingsShortcut = state->createDesktopSettingsShortcut;
@@ -1045,16 +1113,8 @@ void RunInstall(HWND hwnd)
     state->installStarted = false;
     state->page = WizardPage::Finish;
 
-    if (result.success)
-    {
-        SetChecked(state->launchSettingsCheck, false);
-        SetWindowTextW(state->status, L"Setup completed successfully.");
-    }
-    else
-    {
-        SetWindowTextW(state->status, result.error.c_str());
-    }
-
+    state->error = result.error;
+    SetChecked(state->launchSettingsCheck, false);
     UpdateWizardPage(hwnd);
 }
 
@@ -1064,13 +1124,14 @@ int RunSilentInstall(const InstallerOptions& parsedOptions)
     options.installDirectory = parsedOptions.installDirectory;
     options.createStartMenuShortcuts = parsedOptions.createStartMenuShortcuts;
     options.createDesktopSettingsShortcut = parsedOptions.createDesktopSettingsShortcut;
+    options.preserveDesktopShortcut = parsedOptions.preserveDesktopShortcut;
     options.downloadModelDuringInstall = parsedOptions.allowModelDownloadDuringInstall;
 
     const InstallResult result = ExecuteInstall(options, nullptr);
     if (!result.success)
     {
-        OutputDebugStringW((L"Sumire installer failed: " + result.error + L"\r\n").c_str());
-        AppendInstallLog(L"Silent install failed: " + result.error);
+        OutputDebugStringW((std::wstring(L"Sumire installer failed: ") + result.error.en + L"\r\n").c_str());
+        AppendInstallLog(std::wstring(L"Silent install failed: ") + result.error.en);
         return 1;
     }
 
@@ -1118,7 +1179,7 @@ LRESULT CALLBACK WindowProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lPara
                 ControlMenu(IdTitle),
                 nullptr,
                 nullptr);
-            SendMessageW(state->title, WM_SETFONT, reinterpret_cast<WPARAM>(GetStockObject(DEFAULT_GUI_FONT)), TRUE);
+
 
             state->body = CreateWindowW(
                 L"STATIC",
@@ -1135,11 +1196,11 @@ LRESULT CALLBACK WindowProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lPara
 
             state->installPathLabel = CreateWindowW(
                 L"STATIC",
-                L"Install folder",
+                L"",
                 WS_CHILD,
                 16,
                 128,
-                120,
+                480,
                 20,
                 hwnd,
                 ControlMenu(IdInstallPathLabel),
@@ -1161,7 +1222,7 @@ LRESULT CALLBACK WindowProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lPara
 
             state->browseButton = CreateWindowW(
                 L"BUTTON",
-                L"Browse...",
+                L"",
                 WS_CHILD | BS_PUSHBUTTON,
                 406,
                 152,
@@ -1174,11 +1235,11 @@ LRESULT CALLBACK WindowProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lPara
 
             state->startMenuShortcutCheck = CreateWindowW(
                 L"BUTTON",
-                L"Create Start Menu shortcuts",
+                L"",
                 WS_CHILD | BS_AUTOCHECKBOX,
                 16,
                 188,
-                280,
+                480,
                 24,
                 hwnd,
                 ControlMenu(IdStartMenuShortcutCheck),
@@ -1188,11 +1249,11 @@ LRESULT CALLBACK WindowProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lPara
 
             state->desktopSettingsShortcutCheck = CreateWindowW(
                 L"BUTTON",
-                L"Create a desktop shortcut for Sumire Settings",
+                L"",
                 WS_CHILD | BS_AUTOCHECKBOX,
                 16,
                 216,
-                340,
+                480,
                 24,
                 hwnd,
                 ControlMenu(IdDesktopSettingsShortcutCheck),
@@ -1202,11 +1263,11 @@ LRESULT CALLBACK WindowProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lPara
 
             state->downloadModelCheck = CreateWindowW(
                 L"BUTTON",
-                L"Download the default zenz model during install",
+                L"",
                 WS_CHILD | BS_AUTOCHECKBOX,
                 16,
                 244,
-                360,
+                480,
                 24,
                 hwnd,
                 ControlMenu(IdDownloadModelCheck),
@@ -1219,9 +1280,9 @@ LRESULT CALLBACK WindowProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lPara
                 L"",
                 WS_CHILD | WS_VISIBLE,
                 16,
-                280,
+                146,
                 480,
-                40,
+                110,
                 hwnd,
                 ControlMenu(IdStatus),
                 nullptr,
@@ -1229,11 +1290,11 @@ LRESULT CALLBACK WindowProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lPara
 
             state->launchSettingsCheck = CreateWindowW(
                 L"BUTTON",
-                L"Open Sumire Settings after setup closes",
+                L"",
                 WS_CHILD | BS_AUTOCHECKBOX,
                 16,
-                280,
-                300,
+                146,
+                480,
                 24,
                 hwnd,
                 ControlMenu(IdLaunchSettingsCheck),
@@ -1242,11 +1303,11 @@ LRESULT CALLBACK WindowProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lPara
 
             state->backButton = CreateWindowW(
                 L"BUTTON",
-                L"< Back",
+                L"",
                 WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON,
-                236,
+                180,
                 336,
-                80,
+                92,
                 28,
                 hwnd,
                 ControlMenu(IdBack),
@@ -1257,9 +1318,9 @@ LRESULT CALLBACK WindowProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lPara
                 L"BUTTON",
                 L"",
                 WS_CHILD | WS_VISIBLE | BS_DEFPUSHBUTTON,
-                326,
+                282,
                 336,
-                80,
+                108,
                 28,
                 hwnd,
                 ControlMenu(IdNext),
@@ -1268,17 +1329,26 @@ LRESULT CALLBACK WindowProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lPara
 
             state->cancelButton = CreateWindowW(
                 L"BUTTON",
-                L"Cancel",
+                L"",
                 WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON,
-                416,
+                400,
                 336,
-                80,
+                96,
                 28,
                 hwnd,
                 ControlMenu(IdCancel),
                 nullptr,
                 nullptr);
 
+            CreateWindowW(L"BUTTON", L"", WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON,
+                16, 336, 110, 28, hwnd, ControlMenu(IdLanguage), nullptr, nullptr);
+            state->font = CreateFontW(-15, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
+                OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, DEFAULT_PITCH, L"Yu Gothic UI");
+            if (state->font)
+            {
+                for (HWND child = GetWindow(hwnd, GW_CHILD); child; child = GetWindow(child, GW_HWNDNEXT))
+                    SendMessageW(child, WM_SETFONT, reinterpret_cast<WPARAM>(state->font), FALSE);
+            }
             UpdateWizardPage(hwnd);
         }
         return 0;
@@ -1293,6 +1363,14 @@ LRESULT CALLBACK WindowProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lPara
 
             switch (LOWORD(wParam))
             {
+            case IdLanguage:
+                if (state->page != WizardPage::Progress)
+                {
+                    state->english = !state->english;
+                    UpdateWizardPage(hwnd);
+                }
+                return 0;
+
             case IdBrowse:
                 {
                     wchar_t currentPath[MAX_PATH] = {};
@@ -1360,7 +1438,11 @@ LRESULT CALLBACK WindowProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lPara
         return 0;
 
     case WM_DESTROY:
-        delete GetWizardState(hwnd);
+        if (auto* state = GetWizardState(hwnd))
+        {
+            if (state->font) DeleteObject(state->font);
+            delete state;
+        }
         SetWizardState(hwnd, nullptr);
         PostQuitMessage(0);
         return 0;
@@ -1392,7 +1474,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int commandShow)
     HWND hwnd = CreateWindowExW(
         0,
         kWindowClassName,
-        L"Sumire IME Setup",
+        L"Sumire IME セットアップ",
         WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX,
         CW_USEDEFAULT,
         CW_USEDEFAULT,

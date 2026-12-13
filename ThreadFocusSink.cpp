@@ -11,7 +11,9 @@ STDAPI CTextService::OnSetThreadFocus()
 
 STDAPI CTextService::OnKillThreadFocus()
 {
+    if(_kanaKanjiConverter)_kanaKanjiConverter->ResetLearningContext();
     DebugLog(L"[ThreadFocusSink] OnKillThreadFocus\r\n");
+    _CancelDeferredCandidateRefresh();
     return S_OK;
 }
 

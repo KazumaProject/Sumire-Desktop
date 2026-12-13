@@ -1,0 +1,12 @@
+#include "AndroidEngine.h"
+#include "LexiconRegistry.h"
+#include "MozcSystemLexicon.h"
+#include <fstream>
+#include <iostream>
+#include <locale>
+#include <codecvt>
+#include <cassert>
+#include <limits>
+#include <algorithm>
+class ExternalTestLexicon final : public ILexicon {public: DictionaryKind GetKind()const override{return DictionaryKind::User;} void LookupPrefix(const std::wstring& s,size_t start,std::vector<LexiconEntry>* out) const override {out->clear();if(start||s!=L"ねこ")return;LexiconEntry e;e.reading=s;e.surface=L"\U0001F431";e.wordCost=-30000;e.dictionaryKind=DictionaryKind::User;out->push_back(e);e.surface=L"invalid id";e.leftId=999999;e.wordCost=-32768;out->push_back(e);e.leftId=0;e.surface=L"invalid cost";e.wordCost=std::numeric_limits<int>::min();out->push_back(e);e.wordCost=-32768;e.reading=L"あい";e.surface=L"invalid reading";out->push_back(e);} void LookupExact(const std::wstring&,std::vector<LexiconEntry>* out)const override{out->clear();}};
+int main(int argc,char**argv){auto dir=std::filesystem::path(argc>1?argv[1]:"dictionaries")/"mozc";std::ifstream f(dir/"connection_single_column.bin",std::ios::binary);std::vector<int16_t> m;char a,b;while(f.get(a)&&f.get(b))m.push_back(static_cast<int16_t>((static_cast<unsigned char>(a)<<8)|static_cast<unsigned char>(b)));AndroidEngine e;assert(e.Load(dir,m,2672));LexiconRegistry r;r.AddLexicon(std::make_shared<MozcSystemLexicon>(dir));std::wstring_convert<std::codecvt_utf8_utf16<wchar_t>> cv;for(auto s:{L"にほんご",L"きょうはいいてんきです",L"とうきょう",L"よろしくおねがいします",L"すもももももももものうち",L"こんにちは"}){auto z=e.Convert(s,r,{});std::cout<<cv.to_bytes(s)<<":";assert(!z.candidates.empty());for(auto& c:z.candidates)std::cout<<" "<<cv.to_bytes(c.surface)<<"/"<<c.totalCost;std::cout<<std::endl;}assert(e.Convert(L"にほんご",r,[]{return true;}).candidates.empty());int cancelCalls=0;const std::wstring query=L"きょうはいいてんきです";const int trigger=static_cast<int>(query.size()*2+2);assert(e.Convert(query,r,[&]{return ++cancelCalls>=trigger;}).candidates.empty());assert(cancelCalls==trigger);assert(!e.Convert(query,r,{}).candidates.empty());r.AddLexicon(std::make_shared<ExternalTestLexicon>());auto extra=e.Convert(L"ねこ",r,{});assert(std::any_of(extra.candidates.begin(),extra.candidates.end(),[](const auto& c){return c.surface==L"\U0001F431";}));assert(std::none_of(extra.candidates.begin(),extra.candidates.end(),[](const auto& c){return c.surface.find(L"invalid")!=std::wstring::npos;}));assert(e.Convert(L"\U0001F431",r,{}).candidates.empty());}

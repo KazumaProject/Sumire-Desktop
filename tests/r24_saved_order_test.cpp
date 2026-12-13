@@ -1,0 +1,4 @@
+#include "AndroidSavedOrder.h"
+#include <cassert>
+#include <iostream>
+int main(){auto mk=[](std::wstring a,std::wstring b,bool split=true){ConversionCandidate c;c.surface=a+b;c.reading=L"はしを";if(split)c.exactSegments={{0,2,a},{2,3,b}};else c.exactSegments={{0,3,a+b}};return c;};auto a=mk(L"橋",L"を"),b=mk(L"箸",L"を"),x=mk(L"端",L"を",false);std::vector<ConversionCandidate> c={a,x,b};using namespace android_saved_order;apply(L"はしを",c,{{L"はし",L"箸",0,true},{L"はし",L"橋",1,true}});assert(c[0].surface==L"箸を"&&c[1].surface==L"端を"&&c[2].surface==L"橋を");apply(L"はしを",c,{{L"はし",L"箸",0,true},{L"はし",L"橋",1,true},{L"はしを",L"端を",0,false}});assert(c[0].surface==L"端を");auto old=c;apply(L"はしを",c,{{L"はし",L"橋",0,true}});assert(c[0].surface==old[0].surface);std::cout<<"R24 saved exact and lexical cohort order PASS\n";}

@@ -1,10 +1,12 @@
-#include "ZenzClient.h"
+﻿#include "ZenzClient.h"
 
 #ifndef NOMINMAX
 #define NOMINMAX
 #endif
 #include <Windows.h>
 
+#include <algorithm>
+#include <chrono>
 #include <filesystem>
 #include <mutex>
 #include <string>
@@ -14,70 +16,38 @@
 
 #include "SumireSettingsStore.h"
 #include "ZenzProtocol.h"
+#include "ZenzPipeSecurity.h"
 
 namespace
 {
-bool WriteAll(HANDLE handle, const void* data, size_t byteCount)
-{
-    const BYTE* current = static_cast<const BYTE*>(data);
-    size_t remaining = byteCount;
-    while (remaining > 0)
-    {
-        DWORD written = 0;
-        const DWORD chunk = static_cast<DWORD>((std::min)(remaining, static_cast<size_t>(0x7fffffff)));
-        if (!WriteFile(handle, current, chunk, &written, nullptr))
-        {
-            return false;
-        }
-
-        current += written;
-        remaining -= written;
+// Bounded overlapped I/O: a stalled backend must not block the TSF host.
+struct PipeIo {
+    HANDLE pipe; ULONGLONG deadline; std::function<bool()> cancel;
+    bool Transfer(void* data,size_t size,bool write) const {
+        auto* p=static_cast<BYTE*>(data);
+        while(size) {
+            if((cancel&&cancel())||GetTickCount64()>=deadline)return false;
+            OVERLAPPED ov{};ov.hEvent=CreateEventW(nullptr,TRUE,FALSE,nullptr);if(!ov.hEvent)return false;
+            DWORD done=0,count=static_cast<DWORD>((std::min)(size,size_t(32768)));
+            BOOL ok=write?WriteFile(pipe,p,count,&done,&ov):ReadFile(pipe,p,count,&done,&ov);
+            if(!ok&&GetLastError()==ERROR_IO_PENDING) {
+                for(;;) {
+                    if((cancel&&cancel())||GetTickCount64()>=deadline) {
+                        CancelIoEx(pipe,&ov);GetOverlappedResult(pipe,&ov,&done,TRUE);CloseHandle(ov.hEvent);return false;
+                    }
+                    auto wait=WaitForSingleObject(ov.hEvent,10);
+                    if(wait==WAIT_OBJECT_0){ok=GetOverlappedResult(pipe,&ov,&done,FALSE);break;}
+                    if(wait!=WAIT_TIMEOUT){CancelIoEx(pipe,&ov);GetOverlappedResult(pipe,&ov,&done,TRUE);break;}
+                }
+            }
+            CloseHandle(ov.hEvent);if(!ok||!done||done>count)return false;p+=done;size-=done;
+        }return true;
     }
-
-    return true;
-}
-
-bool ReadAll(HANDLE handle, void* data, size_t byteCount)
-{
-    BYTE* current = static_cast<BYTE*>(data);
-    size_t remaining = byteCount;
-    while (remaining > 0)
-    {
-        DWORD read = 0;
-        const DWORD chunk = static_cast<DWORD>((std::min)(remaining, static_cast<size_t>(0x7fffffff)));
-        if (!ReadFile(handle, current, chunk, &read, nullptr) || read == 0)
-        {
-            return false;
-        }
-
-        current += read;
-        remaining -= read;
-    }
-
-    return true;
-}
-
-bool WriteWideString(HANDLE handle, const std::wstring& value)
-{
-    if (value.empty())
-    {
-        return true;
-    }
-
-    return WriteAll(handle, value.data(), value.size() * sizeof(wchar_t));
-}
-
-bool ReadWideString(HANDLE handle, std::uint32_t charCount, std::wstring* value)
-{
-    value->clear();
-    if (charCount == 0)
-    {
-        return true;
-    }
-
-    value->resize(charCount);
-    return ReadAll(handle, value->data(), static_cast<size_t>(charCount) * sizeof(wchar_t));
-}
+    bool Write(const void* p,size_t n)const{return Transfer(const_cast<void*>(p),n,true);}
+    bool Read(void* p,size_t n)const{return Transfer(p,n,false);}
+    bool WriteString(const std::wstring& s)const{return Write(s.data(),s.size()*sizeof(wchar_t));}
+    bool ReadString(uint32_t n,std::wstring& s)const{if(n>4096)return false;s.resize(n);return Read(s.data(),s.size()*sizeof(wchar_t));}
+};
 
 std::filesystem::path GetCurrentModuleDirectory()
 {
@@ -114,10 +84,7 @@ bool IsServiceEnabledInSettings()
     return SumireSettingsStore::Load().zenzServiceEnabled;
 }
 
-bool SendRequestHeader(HANDLE pipe, const ZenzProtocol::RequestHeader& request)
-{
-    return WriteAll(pipe, &request, sizeof(request));
-}
+
 }
 
 ZenzClient::ZenzClient(Config config)
@@ -129,98 +96,22 @@ std::wstring ZenzClient::Generate(
     const std::wstring& reading,
     const std::wstring& leftContext,
     DWORD timeoutMs,
-    const std::function<bool()>& shouldCancel) const
+    const std::function<bool()>& shouldCancel,const std::wstring& rightContext) const
 {
-    const std::wstring modelPath = ResolveModelPath();
-    if (!_config.enabled || !IsServiceEnabledInSettings() || reading.empty() || modelPath.empty())
-    {
-        return L"";
-    }
-
-    if (shouldCancel && shouldCancel())
-    {
-        return L"";
-    }
-
-    if (!EnsureServiceRunning(timeoutMs))
-    {
-        return L"";
-    }
-
-    if (shouldCancel && shouldCancel())
-    {
-        return L"";
-    }
-
-    HANDLE pipe = CreateFileW(
-        ZenzProtocol::kPipeName,
-        GENERIC_READ | GENERIC_WRITE,
-        0,
-        nullptr,
-        OPEN_EXISTING,
-        0,
-        nullptr);
-    if (pipe == INVALID_HANDLE_VALUE)
-    {
-        return L"";
-    }
-
-    DWORD readMode = PIPE_READMODE_MESSAGE;
-    SetNamedPipeHandleState(pipe, &readMode, nullptr, nullptr);
-
-    ZenzProtocol::RequestHeader request;
-    request.readingChars = static_cast<std::uint32_t>(reading.size());
-    request.leftContextChars = static_cast<std::uint32_t>(leftContext.size());
-    request.modelPathChars = static_cast<std::uint32_t>(modelPath.size());
-    request.modelRepoChars = static_cast<std::uint32_t>(_config.modelRepo.size());
-    request.timeoutMs = timeoutMs;
-
-    bool ok = WriteAll(pipe, &request, sizeof(request)) &&
-        WriteWideString(pipe, reading) &&
-        WriteWideString(pipe, leftContext) &&
-        WriteWideString(pipe, modelPath) &&
-        WriteWideString(pipe, _config.modelRepo);
-    if (ok)
-    {
-        FlushFileBuffers(pipe);
-    }
-
-    std::wstring generated;
-    if (ok)
-    {
-        for (;;)
-        {
-            if (shouldCancel && shouldCancel())
-            {
-                ok = false;
-                break;
-            }
-
-            ZenzProtocol::ResponseHeader response;
-            if (!ReadAll(pipe, &response, sizeof(response)) || response.version != ZenzProtocol::kVersion)
-            {
-                ok = false;
-                break;
-            }
-
-            std::wstring chunk;
-            if (!ReadWideString(pipe, response.resultChars, &chunk))
-            {
-                ok = false;
-                break;
-            }
-
-            ok = response.status == static_cast<std::uint32_t>(ZenzProtocol::Status::Ok);
-            if (ok)
-            {
-                generated = std::move(chunk);
-            }
-            break;
-        }
-    }
-
-    CloseHandle(pipe);
-    return ok ? generated : L"";
+    const auto modelPath=ResolveModelPath();
+    if(!_config.enabled||!IsServiceEnabledInSettings()||reading.empty()||modelPath.empty()||reading.size()>4096||leftContext.size()>4096||rightContext.size()>4096||modelPath.size()>32768||_config.modelRepo.size()>4096||!timeoutMs)return {};
+    const auto deadline=GetTickCount64()+timeoutMs;
+    if((shouldCancel&&shouldCancel())||!EnsureServiceRunning((std::min)(timeoutMs,DWORD{250})))return {};
+    if((shouldCancel&&shouldCancel())||GetTickCount64()>=deadline)return {};
+    HANDLE pipe=CreateFileW(ZenzPipeSecurity::PipeName().c_str(),GENERIC_READ|GENERIC_WRITE,0,nullptr,OPEN_EXISTING,FILE_FLAG_OVERLAPPED|SECURITY_SQOS_PRESENT|SECURITY_IDENTIFICATION,nullptr);
+    if(pipe==INVALID_HANDLE_VALUE)return {};
+    DWORD mode=PIPE_READMODE_BYTE;if(!SetNamedPipeHandleState(pipe,&mode,nullptr,nullptr)){CloseHandle(pipe);return {};}
+    PipeIo io{pipe,deadline,shouldCancel};ZenzProtocol::RequestHeader request;
+    request.readingChars=static_cast<uint32_t>(reading.size());request.leftContextChars=static_cast<uint32_t>(leftContext.size());request.rightContextChars=static_cast<uint32_t>(rightContext.size());request.modelPathChars=static_cast<uint32_t>(modelPath.size());request.modelRepoChars=static_cast<uint32_t>(_config.modelRepo.size());
+    const auto now=GetTickCount64();if(now>=deadline){CloseHandle(pipe);return {};}
+    request.timeoutMs=static_cast<DWORD>(deadline-now);ZenzProtocol::ResponseHeader response;std::wstring generated;
+    bool ok=io.Write(&request,sizeof(request))&&io.WriteString(reading)&&io.WriteString(leftContext)&&io.WriteString(rightContext)&&io.WriteString(modelPath)&&io.WriteString(_config.modelRepo)&&io.Read(&response,sizeof(response))&&response.version==ZenzProtocol::kVersion&&response.status==static_cast<uint32_t>(ZenzProtocol::Status::Ok)&&io.ReadString(response.resultChars,generated);
+    CloseHandle(pipe);return ok?generated:std::wstring();
 }
 
 void ZenzClient::WarmUpAsync() const
@@ -242,20 +133,31 @@ void ZenzClient::WarmUpAsync() const
         warmingModels.insert(modelPath);
     }
 
-    const Config config = _config;
-    std::thread([modelPath, config]()
-    {
+    struct Task { std::wstring modelPath; Config config; HMODULE module; };
+    HMODULE module = nullptr;
+    if (!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, reinterpret_cast<LPCWSTR>(&GetCurrentModuleDirectory), &module)) {
+        std::lock_guard<std::mutex> lock(warmUpMutex); warmingModels.erase(modelPath); return;
+    }
+    std::unique_ptr<Task> task;
+    try { task = std::make_unique<Task>(Task{modelPath, _config, module}); } catch (...) {
+        std::lock_guard<std::mutex> lock(warmUpMutex); warmingModels.erase(modelPath); FreeLibrary(module); return;
+    }
+    auto callback = [](PTP_CALLBACK_INSTANCE instance, void* context) noexcept {
+        std::unique_ptr<Task> task(static_cast<Task*>(context));
+        FreeLibraryWhenCallbackReturns(instance, task->module);
+        const auto& modelPath = task->modelPath;
+        const auto& config = task->config;
+        try {
         ZenzClient client(config);
-        bool keepMarked = true;
         if (client.EnsureServiceRunning(1500))
         {
             HANDLE pipe = CreateFileW(
-                ZenzProtocol::kPipeName,
+                ZenzPipeSecurity::PipeName().c_str(),
                 GENERIC_READ | GENERIC_WRITE,
                 0,
                 nullptr,
                 OPEN_EXISTING,
-                0,
+                FILE_FLAG_OVERLAPPED|SECURITY_SQOS_PRESENT|SECURITY_IDENTIFICATION,
                 nullptr);
             if (pipe != INVALID_HANDLE_VALUE)
             {
@@ -264,43 +166,26 @@ void ZenzClient::WarmUpAsync() const
                 request.modelPathChars = static_cast<std::uint32_t>(modelPath.size());
                 request.modelRepoChars = static_cast<std::uint32_t>(config.modelRepo.size());
 
-                const bool ok = SendRequestHeader(pipe, request) &&
-                    WriteWideString(pipe, std::wstring()) &&
-                    WriteWideString(pipe, std::wstring()) &&
-                    WriteWideString(pipe, modelPath) &&
-                    WriteWideString(pipe, config.modelRepo);
-                if (ok)
-                {
-                    FlushFileBuffers(pipe);
-                    ZenzProtocol::ResponseHeader response;
-                    keepMarked =
-                        ReadAll(pipe, &response, sizeof(response)) &&
-                        response.version == ZenzProtocol::kVersion &&
-                        response.status == static_cast<std::uint32_t>(ZenzProtocol::Status::Ok);
-                }
-                else
-                {
-                    keepMarked = false;
-                }
+                DWORD mode=PIPE_READMODE_BYTE;
+                PipeIo io{pipe,GetTickCount64()+60000,{}};ZenzProtocol::ResponseHeader response;
+                (void)(SetNamedPipeHandleState(pipe,&mode,nullptr,nullptr)&&io.Write(&request,sizeof(request))&&io.WriteString(modelPath)&&io.WriteString(config.modelRepo)&&io.Read(&response,sizeof(response))&&response.version==ZenzProtocol::kVersion&&response.status==static_cast<uint32_t>(ZenzProtocol::Status::Ok)&&response.resultChars==0);
 
                 CloseHandle(pipe);
             }
-            else
-            {
-                keepMarked = false;
-            }
-        }
-        else
-        {
-            keepMarked = false;
         }
 
-        if (!keepMarked)
+        } catch (...) {}
+        // Only deduplicate concurrent warmups; allow a later retry after service restart.
         {
             std::lock_guard<std::mutex> lock(warmUpMutex);
             warmingModels.erase(modelPath);
         }
-    }).detach();
+    };
+    auto raw = task.release();
+    if (!TrySubmitThreadpoolCallback(callback, raw, nullptr)) {
+        task.reset(raw); FreeLibrary(module);
+        std::lock_guard<std::mutex> lock(warmUpMutex); warmingModels.erase(modelPath);
+    }
 }
 
 bool ZenzClient::IsEnabled() const
@@ -310,51 +195,24 @@ bool ZenzClient::IsEnabled() const
 
 bool ZenzClient::EnsureServiceRunning(DWORD timeoutMs) const
 {
-    if (WaitNamedPipeW(ZenzProtocol::kPipeName, timeoutMs) != 0)
-    {
-        return true;
-    }
-
-    const std::wstring servicePath = GetServiceExecutablePath();
-    if (servicePath.empty())
-    {
-        return false;
-    }
-
-    static std::mutex startMutex;
-    std::lock_guard<std::mutex> lock(startMutex);
-    if (WaitNamedPipeW(ZenzProtocol::kPipeName, 50) != 0)
-    {
-        return true;
-    }
-
-    STARTUPINFOW startupInfo = {};
-    startupInfo.cb = sizeof(startupInfo);
-    PROCESS_INFORMATION processInfo = {};
-
-    std::wstring commandLine = L"\"";
-    commandLine += servicePath;
-    commandLine += L"\"";
-
-    if (!CreateProcessW(
-            nullptr,
-            commandLine.data(),
-            nullptr,
-            nullptr,
-            FALSE,
-            CREATE_NO_WINDOW,
-            nullptr,
-            nullptr,
-            &startupInfo,
-            &processInfo))
-    {
-        return false;
-    }
-
-    CloseHandle(processInfo.hThread);
-    CloseHandle(processInfo.hProcess);
-
-    return WaitNamedPipeW(ZenzProtocol::kPipeName, timeoutMs) != 0;
+    if(!timeoutMs||ZenzPipeSecurity::PipeName().empty())return false;
+    const auto deadline=GetTickCount64()+timeoutMs;
+    if(WaitNamedPipeW(ZenzPipeSecurity::PipeName().c_str(),NMPWAIT_NOWAIT))return true;
+    // A busy existing server is not a reason to start another model process.
+    auto error=GetLastError();
+    if(error!=ERROR_FILE_NOT_FOUND)return false;
+    const std::wstring servicePath=GetServiceExecutablePath();if(servicePath.empty())return false;
+    static std::timed_mutex startMutex;
+    std::unique_lock<std::timed_mutex> lock(startMutex,std::defer_lock);
+    const auto now=GetTickCount64();if(now>=deadline||!lock.try_lock_for(std::chrono::milliseconds(deadline-now)))return false;
+    if(WaitNamedPipeW(ZenzPipeSecurity::PipeName().c_str(),NMPWAIT_NOWAIT))return true;
+    if(GetLastError()!=ERROR_FILE_NOT_FOUND||GetTickCount64()>=deadline)return false;
+    STARTUPINFOW startupInfo{};startupInfo.cb=sizeof(startupInfo);PROCESS_INFORMATION processInfo{};
+    std::wstring commandLine=L"\""+servicePath+L"\"";
+    if(!CreateProcessW(servicePath.c_str(),commandLine.data(),nullptr,nullptr,FALSE,CREATE_NO_WINDOW,nullptr,nullptr,&startupInfo,&processInfo))return false;
+    CloseHandle(processInfo.hThread);CloseHandle(processInfo.hProcess);
+    // WaitNamedPipe returns immediately while no instance exists; poll briefly for startup.
+    while(GetTickCount64()<deadline){if(WaitNamedPipeW(ZenzPipeSecurity::PipeName().c_str(),NMPWAIT_NOWAIT))return true;Sleep(5);}return false;
 }
 
 std::wstring ZenzClient::GetServiceExecutablePath() const
@@ -388,5 +246,5 @@ std::wstring ZenzClient::ResolveModelPath() const
         return L"";
     }
 
-    return (moduleDirectory / L"models" / L"zenz-v3.1-xsmall-gguf" / L"ggml-model-Q5_K_M.gguf").wstring();
+    return (moduleDirectory / L"models" / L"zenz-v3.2-xsmall-gguf" / L"ggml-model-Q5_K_M.gguf").wstring();
 }

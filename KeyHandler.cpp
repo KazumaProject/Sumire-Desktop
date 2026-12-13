@@ -51,6 +51,11 @@ private:
 
 STDAPI CKeyHandlerEditSession::DoEditSession(TfEditCookie ec)
 {
+    if (_wParam == 'G' && (GetKeyState(VK_CONTROL) & 0x8000) && (GetKeyState(VK_SHIFT) & 0x8000) && !(GetKeyState(VK_MENU) & 0x8000))
+        return _pTextService->_HandleEnglishGrammar(ec,_pContext);
+    if (_wParam == VK_SPACE && (GetKeyState(VK_CONTROL) & 0x8000) &&
+        (GetKeyState(VK_SHIFT) & 0x8000) && !(GetKeyState(VK_MENU) & 0x8000))
+        return _pTextService->_HandleZeroQuery(ec, _pContext);
     std::wstring command;
     if (_pTextService->_TryGetKeymapCommand(_wParam, _lParam, &command))
     {
@@ -212,6 +217,8 @@ BOOL IsRangeCovered(TfEditCookie ec, ITfRange* pRangeTest, ITfRange* pRangeCover
 
 HRESULT CTextService::_HandleCharacterKey(TfEditCookie ec, ITfContext* pContext, WPARAM wParam, LPARAM lParam)
 {
+    _explicitKana = false;
+    if (_compositionState.IsZeroQueryActive()) { _CancelConversion(ec,pContext); _CloseCandidateList(); }
     if (!_IsComposing())
     {
         _StartComposition(pContext);
@@ -223,8 +230,8 @@ HRESULT CTextService::_HandleCharacterKey(TfEditCookie ec, ITfContext* pContext,
     }
 
     InputMode mode = _GetCompositionInputMode();
-    WCHAR rawChar = 0;
-    if (!TryTranslateVirtualKeyToChar(wParam, lParam, &rawChar))
+    WCHAR rawChar = _JisKanaCharacter(wParam, lParam);
+    if (!rawChar && !TryTranslateVirtualKeyToChar(wParam, lParam, &rawChar))
     {
         _pendingAlphabeticShift = FALSE;
         return S_FALSE;
@@ -380,8 +387,34 @@ HRESULT CTextService::_HandleReturnKey(TfEditCookie ec, ITfContext* pContext)
 //
 //----------------------------------------------------------------------------
 
+HRESULT CTextService::_HandleZeroQuery(TfEditCookie ec, ITfContext* pContext)
+{
+    _pendingAlphabeticShift = FALSE;
+    if (!_IsKeyboardOpen() || HasInputScopeOverride() || GetEffectiveInputMode() != InputMode::Hiragana ||
+        _compositionState.GetPhase() != CompositionPhase::Idle || _IsComposing()) return S_FALSE;
+    TF_SELECTION selection{}; ULONG fetched = 0;
+    if (pContext->GetSelection(ec, TF_DEFAULT_SELECTION, 1, &selection, &fetched) != S_OK || !fetched || !selection.range) return S_FALSE;
+    BOOL empty = FALSE;
+    std::wstring context;
+    if (selection.range->IsEmpty(ec, &empty) == S_OK && empty) context = _GetLeftContextText(ec,selection.range);
+    selection.range->Release();
+    if (!_EnsureConverter()) return S_FALSE;
+    auto candidates = _kanaKanjiConverter->ZeroQueryCandidates(context);
+    if (candidates.empty()) return S_OK;
+    _StartComposition(pContext);
+    if (!_IsComposing()) return E_FAIL;
+    if (!_compositionState.BeginZeroQuery(candidates)) { _TerminateComposition(ec,pContext); return S_FALSE; }
+    _compositionPhase = _compositionState.GetPhase();
+    auto hr = _UpdateCompositionText(ec,pContext);
+    if (SUCCEEDED(hr)) hr = _ShowCandidateList(ec,pContext);
+    if (FAILED(hr)) { _CancelConversion(ec,pContext); _CloseCandidateList(); }
+    return hr;
+}
+
 HRESULT CTextService::_HandleSpaceKey(TfEditCookie ec, ITfContext* pContext)
 {
+    _explicitKana = false;
+    if (_compositionState.IsZeroQueryActive()) return _SelectNextCandidate(ec,pContext);
     _pendingAlphabeticShift = FALSE;
     const bool shiftDown = IsShiftKeyDown();
     CompositionPhase phase = _compositionState.GetPhase();
@@ -439,13 +472,14 @@ HRESULT CTextService::_HandleSpaceKey(TfEditCookie ec, ITfContext* pContext)
         return _ShowCandidateList(ec, pContext);
     }
 
-    std::wstring leftContext;
+    std::wstring leftContext,rightContext;
     if (_pComposition != NULL)
     {
         ITfRange* pRangeComposition = NULL;
         if (_pComposition->GetRange(&pRangeComposition) == S_OK && pRangeComposition != NULL)
         {
             leftContext = _GetLeftContextText(ec, pRangeComposition);
+            rightContext = _GetRightContextText(ec,pRangeComposition);
             pRangeComposition->Release();
         }
     }
@@ -456,7 +490,7 @@ HRESULT CTextService::_HandleSpaceKey(TfEditCookie ec, ITfContext* pContext)
         if (_liveConversionEnabled != FALSE &&
             _liveZenzCandidateHasFinal &&
             _liveZenzCandidateReading == _compositionState.GetReading() &&
-            _liveZenzCandidateLeftContext == leftContext &&
+            _liveZenzCandidateLeftContext == leftContext && _liveZenzCandidateRightContext == rightContext &&
             !_liveZenzCandidateSurface.empty())
         {
             ConversionCandidate candidate;
@@ -478,17 +512,20 @@ HRESULT CTextService::_HandleSpaceKey(TfEditCookie ec, ITfContext* pContext)
         }
     }
 
+    if (!_EnsureConverter()) return S_FALSE;
     if (!_compositionState.StartConversion(
-            _kanaKanjiConverter,
+            *_kanaKanjiConverter,
             _GetCompositionInputMode(),
             _romajiConverter,
             leftContext,
             _liveConversionEnabled != FALSE,
-            liveZenzCandidates))
+            liveZenzCandidates,
+            !HasInputScopeOverride(),rightContext))
     {
         return S_OK;
     }
 
+    _ArmDeferredCandidateRefresh();
     if (_compositionState.IsAlphabeticPreeditActive() || _liveConversionEnabled != FALSE)
     {
         if (!_compositionState.BeginSegmentSelection())
@@ -611,6 +648,19 @@ HRESULT CTextService::_HandleKeymapCommand(TfEditCookie ec, ITfContext* pContext
     if (command == L"InsertCharacter")
     {
         return _HandleCharacterKey(ec, pContext, wParam, lParam);
+    }
+    if (command == L"ConvertToHiragana" || command == L"ConvertToFullKatakana" ||
+        command == L"ConvertToHalfWidth")
+    {
+        if (!_IsComposing() || _compositionState.Empty()) return S_FALSE;
+        const auto mode = command == L"ConvertToHiragana" ? InputMode::Hiragana :
+            command == L"ConvertToFullKatakana" ? InputMode::FullwidthKatakana : InputMode::HalfwidthKatakana;
+        _CloseCandidateList();
+        _compositionState.SetAlphabeticPreeditActive(false);
+        _compositionState.CancelConversion(mode, _romajiConverter);
+        _compositionPhase = _compositionState.GetPhase();
+        _explicitKana = true;
+        return _UpdateCompositionText(ec, pContext);
     }
     if (command == L"Backspace")
     {
@@ -740,8 +790,25 @@ HRESULT CTextService::_HandleKeymapCommand(TfEditCookie ec, ITfContext* pContext
     {
         return _HandleModeToggleKey(ec, pContext);
     }
+    if (command == L"ToggleJisKana" || command == L"UseJisKana" || command == L"UseRomaji")
+    {
+        if (lParam & (1L << 30)) return S_OK;
+        if (_IsComposing()) _HandleReturnKey(ec, pContext);
+        _jisKana = command == L"ToggleJisKana" ? !_jisKana : command == L"UseJisKana";
+        BYTE keys[256]{};
+        if (GetKeyboardState(keys) && (keys[VK_KANA] & 1))
+        {
+            keys[VK_KANA] &= 0xfe;
+            SetKeyboardState(keys);
+        }
+        SetUserInputMode(InputMode::Hiragana);
+        _SetKeyboardOpen(TRUE);
+        _UpdateLanguageBar();
+        return S_OK;
+    }
     if (command == L"IMEOn")
     {
+        SetUserInputMode(InputMode::Hiragana);
         _SetKeyboardOpen(TRUE);
         _UpdateLanguageBar();
         return S_OK;
@@ -753,6 +820,7 @@ HRESULT CTextService::_HandleKeymapCommand(TfEditCookie ec, ITfContext* pContext
             _CancelConversion(ec, pContext);
             _CloseCandidateList();
         }
+        if (command == L"IMEOff" && _IsComposing()) _HandleReturnKey(ec, pContext);
         _SetKeyboardOpen(FALSE);
         _UpdateLanguageBar();
         return S_OK;
@@ -873,3 +941,17 @@ HRESULT CTextService::_HandleModeToggleKey(TfEditCookie ec, ITfContext* pContext
 }
 
 
+
+HRESULT CTextService::_HandleEnglishGrammar(TfEditCookie ec,ITfContext* pContext) {
+    if(!_IsKeyboardOpen()||HasInputScopeOverride()||_IsComposing()||_compositionState.GetPhase()!=CompositionPhase::Idle||!pContext)return S_FALSE;
+    TF_SELECTION sel{};ULONG count=0;if(pContext->GetSelection(ec,TF_DEFAULT_SELECTION,1,&sel,&count)!=S_OK||count!=1||!sel.range)return S_FALSE;
+    BOOL empty=FALSE;ITfRange* range=nullptr;auto hr=sel.range->IsEmpty(ec,&empty);if(SUCCEEDED(hr)&&empty)hr=sel.range->Clone(&range);sel.range->Release();if(FAILED(hr)||!range)return S_FALSE;
+    LONG shifted=0;WCHAR buf[512];ULONG got=0;hr=range->ShiftStart(ec,-512,&shifted,nullptr);if(FAILED(hr)||shifted>=0||range->GetText(ec,0,buf,512,&got)!=S_OK||got!=static_cast<ULONG>(-shifted)){range->Release();return S_FALSE;}
+    if (!_EnsureConverter()) { range->Release(); return S_FALSE; }
+    std::wstring before(buf,got);auto rule=_kanaKanjiConverter->GrammarRule(before,shifted>-512);if(!rule){range->Release();return S_FALSE;}
+    // Restrict the edit to the exact verb span, recheck the original to avoid stale replacements.
+    LONG moved=0;if(range->ShiftEnd(ec,-static_cast<LONG>(before.size()-rule->end),&moved,nullptr)!=S_OK||moved!=-static_cast<LONG>(before.size()-rule->end)){range->Release();return S_FALSE;}
+    if(range->ShiftStart(ec,static_cast<LONG>(rule->start),&moved,nullptr)!=S_OK||moved!=static_cast<LONG>(rule->start)){range->Release();return S_FALSE;}
+    WCHAR check[512];ULONG n=0;if(range->GetText(ec,0,check,512,&n)!=S_OK||std::wstring(check,n)!=rule->original){range->Release();return S_FALSE;}
+    hr=range->SetText(ec,0,rule->replacement.c_str(),static_cast<LONG>(rule->replacement.size()));range->Release();return hr;
+}

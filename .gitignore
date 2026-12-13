@@ -47,3 +47,16 @@ dist/
 # バックアップやアップグレードログ
 Backup/
 UpgradeLog*.htm
+
+# Python migration tool caches
+__pycache__/
+*.pyc
+/local-build/
+/reference/
+/build-utility-jre/
+/build-logs/
+/HANDOVER.txt
+/tests/validation.txt
+/tests/*-result.txt
+/tests/import-result.tsv
+/tests/r13-utility-parity.txt

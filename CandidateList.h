@@ -47,6 +47,7 @@ public:
 
     HRESULT _StartCandidateList(TfClientId tid, ITfDocumentMgr *pDocumentMgr, ITfContext *pContextDocument, TfEditCookie ec, ITfRange *pRangeComposition);
     void _EndCandidateList();
+    void _RefreshCandidates();
 
     BOOL _IsContextCandidateWindow(ITfContext *pContext);
 

@@ -18,6 +18,7 @@ public:
 
     virtual DictionaryKind GetKind() const override;
     virtual void LookupPrefix(const std::wstring& reading, size_t start, std::vector<LexiconEntry>* out) const override;
+    void LookupPrediction(const std::wstring& reading, std::vector<LexiconEntry>* out) const override;
     virtual void LookupExact(const std::wstring& reading, std::vector<LexiconEntry>* out) const override;
 
     bool IsLoaded() const;

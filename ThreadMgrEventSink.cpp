@@ -53,6 +53,7 @@ STDAPI CTextService::OnUninitDocumentMgr(ITfDocumentMgr *pDocMgr)
 
 STDAPI CTextService::OnSetFocus(ITfDocumentMgr *pDocMgrFocus, ITfDocumentMgr *pDocMgrPrevFocus)
 {
+    if(pDocMgrFocus!=pDocMgrPrevFocus){_CancelDeferredCandidateRefresh();if(_kanaKanjiConverter)_kanaKanjiConverter->ResetLearningContext();}
     UNREFERENCED_PARAMETER(pDocMgrPrevFocus);
 
     _ReloadSettings();

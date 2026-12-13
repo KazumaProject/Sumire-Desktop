@@ -1,4 +1,4 @@
-#include <windows.h>
+﻿#include <windows.h>
 #include <commctrl.h>
 #include <commdlg.h>
 #include <tlhelp32.h>
@@ -13,9 +13,15 @@
 #include <thread>
 #include <vector>
 
+#include "AndroidUserDictionary.h"
+#include "AndroidAi.h"
+#include "DeferredRequestScope.h"
+#include <wincrypt.h>
+#pragma comment(lib,"crypt32.lib")
 #include "PersonNameLexicon.h"
 #include "KeymapStore.h"
 #include "SumireSettingsStore.h"
+#include "SettingsTheme.h"
 
 namespace
 {
@@ -51,6 +57,11 @@ enum ControlId
     IdCheckLiveConversionSourceView = 123,
     IdButtonUninstall = 124,
     IdButtonKeymap = 125,
+    IdAndroidImport = 126,
+    IdAndroidExport = 127,
+    IdCheckJisKana = 128,
+    IdTemplates = 129,
+    IdHistory = 130,
 };
 
 struct BuildResult
@@ -63,6 +74,7 @@ struct BuildResult
 struct WindowState
 {
     std::wstring uiLanguage = L"ja";
+    HFONT uiFont = nullptr;
     HWND liveConversion = nullptr;
     HWND liveConversionSourceView = nullptr;
     HWND settingsLanguage = nullptr;
@@ -946,6 +958,7 @@ LRESULT CALLBACK KeymapEditorWindowProc(HWND hwnd, UINT message, WPARAM wParam, 
             PopulateKeymapProfiles(hwnd);
             ClearKeymapBindingEditors(hwnd);
             SetKeymapEditorMessage(hwnd, L"Unsupported commands are kept in JSON/TSV but are not executed yet.");
+            SettingsTheme::Attach(hwnd);
         }
         return 0;
 
@@ -1080,7 +1093,7 @@ std::wstring GetDefaultZenzModelRepoForPreset(const std::wstring& preset)
 {
     if (preset == L"xsmall")
     {
-        return L"https://huggingface.co/Miwa-Keita/zenz-v3.1-xsmall-gguf";
+        return L"https://huggingface.co/Miwa-Keita/zenz-v3.2-xsmall-gguf";
     }
 
     if (preset == L"small")
@@ -1102,7 +1115,7 @@ std::wstring GetDefaultZenzModelPathForPreset(const std::wstring& preset)
 
     if (preset == L"xsmall")
     {
-        return (root / L"models" / L"zenz-v3.1-xsmall-gguf" / L"ggml-model-Q5_K_M.gguf").wstring();
+        return (root / L"models" / L"zenz-v3.2-xsmall-gguf" / L"ggml-model-Q5_K_M.gguf").wstring();
     }
 
     if (preset == L"small")
@@ -1216,7 +1229,8 @@ void UpdateZenzModelWarning(HWND hwnd)
     const std::wstring modelPath = ResolveZenzModelPath(preset, GetWindowTextString(state->zenzModelPath));
     if (modelPath.empty())
     {
-        SetWindowTextW(state->zenzWarning, L"Warning: choose a GGUF model file before enabling zenz.");
+        SetWindowTextW(state->zenzWarning, UiText(state->uiLanguage,
+            L"zenz を有効にするには GGUF モデルを選択してください。", L"Choose a GGUF model before enabling zenz."));
         return;
     }
 
@@ -1229,7 +1243,8 @@ void UpdateZenzModelWarning(HWND hwnd)
 
     SetWindowTextW(
         state->zenzWarning,
-        L"Warning: GGUF model not found. Download it during install or place it at the path above.");
+        UiText(state->uiLanguage, L"GGUF モデルが見つかりません。上のパスを確認してください。",
+               L"GGUF model not found. Check the path above."));
 }
 
 void UpdateZenzServiceStatus(HWND hwnd)
@@ -1245,19 +1260,20 @@ void UpdateZenzServiceStatus(HWND hwnd)
     std::wstring text;
     if (!serviceEnabled)
     {
-        text = running ? L"Service disabled (still stopping...)" : L"Service disabled";
+        text = running ? UiText(state->uiLanguage, L"サービスを停止しています…", L"Service disabled (still stopping...)")
+                       : UiText(state->uiLanguage, L"サービスは無効です", L"Service disabled");
     }
     else if (GetZenzServiceExecutablePath().empty())
     {
-        text = L"Service executable not found";
+        text = UiText(state->uiLanguage, L"サービスの実行ファイルが見つかりません", L"Service executable not found");
     }
     else if (running)
     {
-        text = L"Service running";
+        text = UiText(state->uiLanguage, L"サービスは実行中です", L"Service running");
     }
     else
     {
-        text = L"Service stopped (starts on demand)";
+        text = UiText(state->uiLanguage, L"サービスは停止中です（必要時に起動）", L"Service stopped (starts on demand)");
     }
 
     SetWindowTextW(state->zenzServiceStatus, text.c_str());
@@ -1444,6 +1460,9 @@ void UpdateButtons(HWND hwnd)
     EnableWindow(GetDlgItem(hwnd, IdButtonRemoveDictionary), hasSelection && !state->buildInProgress);
     EnableWindow(GetDlgItem(hwnd, IdButtonBuildSelected), hasSelection && !state->buildInProgress);
     EnableWindow(GetDlgItem(hwnd, IdButtonBuildAll), canBuildAll);
+    EnableWindow(GetDlgItem(hwnd, IdAndroidImport), !state->buildInProgress);
+    EnableWindow(GetDlgItem(hwnd, IdAndroidExport), !state->buildInProgress);
+    EnableWindow(GetDlgItem(hwnd, IdTemplates), !state->buildInProgress);
     EnableWindow(GetDlgItem(hwnd, IdButtonUninstall), !state->buildInProgress);
     EnableWindow(GetDlgItem(hwnd, IdButtonClose), !state->buildInProgress);
 }
@@ -1472,6 +1491,7 @@ bool SaveSettingsToStore(HWND hwnd, bool showStatus)
     SumireSettingsStore::Settings settings;
     settings.liveConversionEnabled = GetCheckBoxState(state->liveConversion);
     settings.liveConversionSourceViewEnabled = GetCheckBoxState(state->liveConversionSourceView);
+    settings.jisKanaInput = GetCheckBoxState(GetDlgItem(hwnd, IdCheckJisKana));
     settings.candidatePageSize = pageSize;
     settings.settingsUiLanguage = GetCurrentUiLanguage(hwnd);
     settings.romajiMapPath = Trim(GetWindowTextString(state->romajiMapPath));
@@ -1533,6 +1553,7 @@ void LoadSettingsIntoWindow(HWND hwnd)
     state->uiLanguage = settings.settingsUiLanguage;
     SetCheckBoxState(state->liveConversion, settings.liveConversionEnabled);
     SetCheckBoxState(state->liveConversionSourceView, settings.liveConversionSourceViewEnabled);
+    SetCheckBoxState(GetDlgItem(hwnd, IdCheckJisKana), settings.jisKanaInput);
     SendMessageW(state->settingsLanguage, CB_SETCURSEL, settings.settingsUiLanguage == L"en" ? 1 : 0, 0);
     SetWindowTextW(state->candidatePageSize, std::to_wstring(settings.candidatePageSize).c_str());
     SetWindowTextW(state->romajiMapPath, settings.romajiMapPath.c_str());
@@ -1556,8 +1577,8 @@ void LoadSettingsIntoWindow(HWND hwnd)
         hwnd,
         UiText(
             state->uiLanguage,
-            L"この画面から TXT をビルドします。IME 本体はビルド済み辞書のみを読み込み、zenz は llama.cpp で GGUF を読み込みます。",
-            L"Build TXT files from this window. The IME loads built binaries only, and zenz loads GGUF through llama.cpp."));
+            L"Android の通常ユーザー辞書はビルド不要です。下のボタンで user_dictionary_backup.txt を読み込み・書き出しできます。",
+            L"Use the Android buttons for user_dictionary_backup.txt. This dictionary is separate from the profiles above and needs no build."));
 }
 
 void BrowseRomajiMapFile(HWND hwnd)
@@ -1603,6 +1624,514 @@ void BrowseZenzModelFile(HWND hwnd)
         SetWindowTextW(state->zenzModelPath, buffer.c_str());
         UpdateZenzModelWarning(hwnd);
     }
+}
+
+std::wstring DictionaryError(HWND hwnd, AndroidUserDictionary::Error error)
+{
+    using AndroidUserDictionary::Error;
+    switch (error)
+    {
+    case Error::InvalidBackup:
+        return LocalizedText(hwnd, L"通常ユーザー辞書の形式・文字数・品詞・スコア、または重複を確認してください。",
+                             L"Check the user backup format, field lengths, part of speech, scores and duplicates.");
+    case Error::InvalidDictionary:
+        return LocalizedText(hwnd, L"保存済みの android-user-dictionary.tsv に不正な形式または重複があります。",
+                             L"The existing android-user-dictionary.tsv has invalid or duplicate entries.");
+    case Error::Limit:
+        return LocalizedText(hwnd, L"辞書の上限は20万語、各ファイル64 MiBです。",
+                             L"The limit is 200,000 words and 64 MiB per file.");
+    case Error::Empty:
+        return LocalizedText(hwnd, L"対象の Android ユーザー辞書に単語がありません。",
+                             L"The Android user dictionary has no entries.");
+    case Error::Busy:
+    case Error::Changed:
+        return LocalizedText(hwnd, L"辞書が使用中または変更されたため、もう一度読み込んでください。",
+                             L"The dictionary is busy or has changed. Please import again.");
+    case Error::Destination:
+        return LocalizedText(hwnd, L"辞書本体とは別の .txt または .json ファイルを指定してください。",
+                             L"Choose a separate .txt or .json file.");
+    default:
+        return LocalizedText(hwnd, L"ファイルを読み書きできません。パス、権限、空き容量を確認してください。",
+                             L"Cannot read or write the file. Check the path, permissions and free space.");
+    }
+}
+
+AndroidUserDictionary::Action ConfirmAndroidImport(HWND hwnd, const AndroidUserDictionary::Summary& summary, bool templates = false)
+{
+    using AndroidUserDictionary::Action;
+    const auto title = templates ? UiText(GetCurrentUiLanguage(hwnd), L"定型文", L"Templates") :
+        UiText(GetCurrentUiLanguage(hwnd), L"Android ユーザー辞書", L"Android user dictionary");
+    std::wstring text = LocalizedText(hwnd, L"新規追加　", L"New entries  ") + std::to_wstring(summary.added)
+        + LocalizedText(hwnd, L"\n登録済み（変更なし）　", L"\nUnchanged  ") + std::to_wstring(summary.identical)
+        + LocalizedText(hwnd, L"\n同じ読み・表記で品詞またはスコアが異なる語　", L"\nDifferent POS or score for the same reading and word  ")
+        + std::to_wstring(summary.conflicts);
+    if (!summary.conflicts && !summary.added)
+    {
+        MessageBoxW(hwnd, text.c_str(), title, MB_OK | MB_ICONINFORMATION);
+        return Action::Cancel;
+    }
+    text += LocalizedText(hwnd, L"\n\n既存の辞書は変更前にバックアップします。", L"\n\nAn existing dictionary will be backed up before changes.");
+    if (summary.conflicts)
+    {
+        text += LocalizedText(hwnd, L"\n品詞・スコアが異なる語を更新しますか？\n\nはい　取り込む値で更新\nいいえ　既存の値を維持\nキャンセル　読み込みを中止",
+                              L"\nUpdate conflicting entries?\n\nYes   Use imported values\nNo   Keep existing values\nCancel   Abort import");
+        const int answer = MessageBoxW(hwnd, text.c_str(), title, MB_YESNOCANCEL | MB_DEFBUTTON2 | MB_ICONQUESTION);
+        if (answer == IDYES) return Action::UpdateExisting;
+        if (answer == IDNO) return Action::KeepExisting;
+        return Action::Cancel;
+    }
+    text += LocalizedText(hwnd, L"\n新しい単語を追加しますか？", L"\nAdd the new entries?");
+    return MessageBoxW(hwnd, text.c_str(), title, MB_OKCANCEL | MB_ICONQUESTION) == IDOK
+        ? Action::KeepExisting : Action::Cancel;
+}
+
+void TransferAndroidDictionary(HWND hwnd, bool importing)
+{
+    using namespace AndroidUserDictionary;
+    const auto title = UiText(GetCurrentUiLanguage(hwnd), L"Android ユーザー辞書", L"Android user dictionary");
+    Error error = Error::File;
+    try
+    {
+        std::wstring buffer(32768, L'\0');
+        if (!importing) wcscpy_s(buffer.data(), buffer.size(), L"user_dictionary_backup.txt");
+        OPENFILENAMEW dialog{};
+        dialog.lStructSize = sizeof(dialog);
+        dialog.hwndOwner = hwnd;
+        dialog.lpstrTitle = title;
+        dialog.lpstrFilter = L"Android (*.txt;*.json)\0*.txt;*.json\0";
+        dialog.lpstrDefExt = L"txt";
+        dialog.lpstrFile = buffer.data();
+        dialog.nMaxFile = static_cast<DWORD>(buffer.size());
+        dialog.Flags = OFN_EXPLORER | OFN_NOCHANGEDIR | OFN_PATHMUSTEXIST | OFN_HIDEREADONLY |
+                       (importing ? OFN_FILEMUSTEXIST : OFN_OVERWRITEPROMPT);
+        if (!(importing ? GetOpenFileNameW(&dialog) : GetSaveFileNameW(&dialog)))
+        {
+            if (!CommDlgExtendedError()) return;
+            throw Error::File;
+        }
+        const std::filesystem::path file(buffer.c_str());
+        if (importing)
+        {
+            const auto result = Import(file, [hwnd](const Summary& summary) { return ConfirmAndroidImport(hwnd, summary); });
+            if (!result.added && !result.updated) return;
+            std::wstring message = LocalizedText(hwnd, L"追加 ", L"Added ") + std::to_wstring(result.added)
+                + LocalizedText(hwnd, L"　更新 ", L"   Updated ") + std::to_wstring(result.updated)
+                + LocalizedText(hwnd, L"\n反映には Sumire を使用中のアプリを再起動してください。",
+                                L"\nRestart apps using Sumire to load the dictionary.");
+            SetStatusText(hwnd, message);
+            if (!result.backup.empty())
+                message += LocalizedText(hwnd, L"\n\n変更前の辞書\n", L"\n\nBackup\n") + result.backup.wstring();
+            MessageBoxW(hwnd, message.c_str(), title, MB_OK | MB_ICONINFORMATION);
+        }
+        else
+        {
+            const auto count = Export(file);
+            SetStatusText(hwnd, LocalizedText(hwnd, L"Android ユーザー辞書の書き出し完了　", L"Android user dictionary exported. Entries  ")
+                          + std::to_wstring(count) + L"\n" + file.filename().wstring());
+        }
+        return;
+    }
+    catch (Error reason) { error = reason; }
+    catch (const std::exception&) { error = Error::File; }
+    MessageBoxW(hwnd, DictionaryError(hwnd, error).c_str(), title, MB_OK | MB_ICONERROR);
+}
+
+namespace TemplateEditor
+{
+using namespace AndroidUserDictionary;
+enum Id { List = 210, Reading, Body, Score, Add, Update, Remove, Load, WriteFileButton, Clear };
+struct State
+{
+    HWND owner;
+    TemplateStore store;
+    std::wstring language;
+    HFONT font;
+};
+
+void Refresh(HWND hwnd, State& state)
+{
+    SendDlgItemMessageW(hwnd, List, LB_RESETCONTENT, 0, 0);
+    for (const auto& row : state.store.rows)
+    {
+        auto preview = row.reading + L"    " + row.word.substr(0, 100);
+        for (auto& ch : preview) if (ch == L'\r' || ch == L'\n' || ch == L'\t') ch = L' ';
+        SendDlgItemMessageW(hwnd, List, LB_ADDSTRING, 0, reinterpret_cast<LPARAM>(preview.c_str()));
+    }
+    SetDlgItemTextW(hwnd, Reading, L"");
+    SetDlgItemTextW(hwnd, Body, L"");
+    SetDlgItemInt(hwnd, Score, 4000, TRUE);
+    EnableWindow(GetDlgItem(hwnd, Update), FALSE);
+    EnableWindow(GetDlgItem(hwnd, Remove), FALSE);
+}
+
+INT_PTR CALLBACK Proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
+{
+    auto* state = reinterpret_cast<State*>(GetWindowLongPtrW(hwnd, DWLP_USER));
+    if (msg == WM_INITDIALOG)
+    {
+        state = reinterpret_cast<State*>(lp);
+        SetWindowLongPtrW(hwnd, DWLP_USER, lp);
+    }
+    if (!state) return FALSE;
+    const auto label = [&](const wchar_t* ja, const wchar_t* en) { return UiText(state->language, ja, en); };
+    const auto title = label(L"定型文", L"Templates");
+    try
+    {
+        if (msg == WM_INITDIALOG)
+        {
+            SetWindowTextW(hwnd, title);
+            RECT r{0, 0, 550, 455};
+            AdjustWindowRectEx(&r, static_cast<DWORD>(GetWindowLongPtrW(hwnd, GWL_STYLE)), FALSE,
+                               static_cast<DWORD>(GetWindowLongPtrW(hwnd, GWL_EXSTYLE)));
+            SetWindowPos(hwnd, nullptr, 0, 0, r.right-r.left, r.bottom-r.top, SWP_NOACTIVATE|SWP_NOMOVE|SWP_NOZORDER);
+            auto control = [&](const wchar_t* type, const wchar_t* text, int id, DWORD style, int x, int y, int w, int h) {
+                HWND child = CreateWindowW(type, text, WS_CHILD | WS_VISIBLE | style | (id ? WS_TABSTOP : 0),
+                    x,y,w,h,hwnd,ControlMenu(id),nullptr,nullptr);
+                SendMessageW(child, WM_SETFONT, reinterpret_cast<WPARAM>(state->font), FALSE);
+            };
+            control(L"STATIC", label(L"読みを入力して Space で変換します。スコアが小さい順に表示します。",
+                L"Type the reading and press Space. Lower scores appear first."), 0, 0, 16, 12, 518, 22);
+            control(L"LISTBOX", L"", List, WS_BORDER|WS_VSCROLL|LBS_NOTIFY|LBS_NOINTEGRALHEIGHT, 16, 40, 518, 143);
+            control(L"STATIC", label(L"読み", L"Reading"), 0, 0, 16, 198, 69, 22);
+            control(L"EDIT", L"", Reading, WS_BORDER|ES_AUTOHSCROLL, 87, 194, 242, 26);
+            control(L"STATIC", label(L"スコア", L"Score"), 0, 0, 346, 198, 60, 22);
+            control(L"EDIT", L"", Score, WS_BORDER|ES_AUTOHSCROLL, 408, 194, 126, 26);
+            control(L"STATIC", label(L"本文", L"Text"), 0, 0, 16, 233, 69, 22);
+            control(L"EDIT", L"", Body, WS_BORDER|ES_MULTILINE|ES_WANTRETURN|WS_VSCROLL|ES_AUTOVSCROLL, 87, 230, 447, 100);
+            control(L"BUTTON", label(L"クリア", L"Clear"), Clear, 0, 16, 342, 92, 28);
+            control(L"BUTTON", label(L"追加", L"Add"), Add, 0, 217, 342, 99, 28);
+            control(L"BUTTON", label(L"更新", L"Update"), Update, 0, 326, 342, 99, 28);
+            control(L"BUTTON", label(L"削除", L"Remove"), Remove, 0, 435, 342, 99, 28);
+            control(L"BUTTON", label(L"Android 読み込み…", L"Import Android…"), Load, 0, 16, 404, 172, 30);
+            control(L"BUTTON", label(L"Android 書き出し…", L"Export Android…"), WriteFileButton, 0, 198, 404, 172, 30);
+            control(L"BUTTON", label(L"閉じる", L"Close"), IDCANCEL, 0, 435, 404, 99, 30);
+            SendDlgItemMessageW(hwnd, Body, EM_SETLIMITTEXT, 65535, 0);
+            Refresh(hwnd, *state);
+            SettingsTheme::Attach(hwnd);
+            return TRUE;
+        }
+        if (msg != WM_COMMAND) return FALSE;
+        const int id = LOWORD(wp);
+        if (id == IDCANCEL) { EndDialog(hwnd, 0); return TRUE; }
+        const auto index = static_cast<size_t>(SendDlgItemMessageW(hwnd, List, LB_GETCURSEL, 0, 0));
+        auto& rows = state->store.rows;
+        if (id == List && HIWORD(wp) == LBN_SELCHANGE && index < rows.size())
+        {
+            const auto& row = rows[index];
+            SetDlgItemTextW(hwnd, Reading, row.reading.c_str());
+            std::wstring body;
+            for (auto ch : row.word)
+            {
+                if (ch == L'\n' && (body.empty() || body.back() != L'\r')) body += L'\r';
+                body += ch;
+            }
+            SetDlgItemTextW(hwnd, Body, body.c_str());
+            SetDlgItemInt(hwnd, Score, row.score, TRUE);
+            EnableWindow(GetDlgItem(hwnd, Update), TRUE);
+            EnableWindow(GetDlgItem(hwnd, Remove), TRUE);
+            return TRUE;
+        }
+        if (id == Load || id == WriteFileButton)
+        {
+            wchar_t file[32768]{};
+            if (id == WriteFileButton) wcscpy_s(file, L"user_template_backup.txt");
+            OPENFILENAMEW ofn{sizeof(ofn)};
+            ofn.hwndOwner = hwnd;
+            ofn.lpstrFile = file;
+            ofn.nMaxFile = ARRAYSIZE(file);
+            ofn.lpstrTitle = title;
+            ofn.lpstrDefExt = L"txt";
+            ofn.lpstrFilter = L"Android (*.txt;*.json)\0*.txt;*.json\0";
+            ofn.Flags = OFN_NOCHANGEDIR|OFN_PATHMUSTEXIST|OFN_EXPLORER|
+                        (id == Load ? OFN_FILEMUSTEXIST : OFN_OVERWRITEPROMPT);
+            if (id == Load && GetOpenFileNameW(&ofn))
+            {
+                ImportTemplates(file, [&](const Summary& summary) { return ConfirmAndroidImport(state->owner, summary, true); });
+                state->store = LoadTemplates();
+                Refresh(hwnd, *state);
+            }
+            else if (id == WriteFileButton && GetSaveFileNameW(&ofn))
+            {
+                ExportTemplates(file);
+                MessageBoxW(hwnd, label(L"定型文を書き出しました。", L"Templates exported."), title, MB_OK);
+            }
+            return TRUE;
+        }
+        if (id == Clear)
+        {
+            Refresh(hwnd, *state);
+            SetFocus(GetDlgItem(hwnd, Reading));
+            return TRUE;
+        }
+        if (id != Add && id != Update && id != Remove) return FALSE;
+        if (id != Add && index >= rows.size()) return TRUE;
+        auto next = state->store;
+        if (id == Remove)
+        {
+            if (MessageBoxW(hwnd, label(L"選択した定型文を削除しますか？", L"Delete this template?"), title,
+                MB_OKCANCEL|MB_DEFBUTTON2) != IDOK) return TRUE;
+            next.rows.erase(next.rows.begin() + index);
+        }
+        else
+        {
+            Template row = id == Add ? Template{} : rows[index];
+            row.reading = Trim(GetWindowTextString(GetDlgItem(hwnd, Reading)));
+            row.word = GetWindowTextString(GetDlgItem(hwnd, Body));
+            for (size_t i = 0; (i = row.word.find(L"\r\n", i)) != std::wstring::npos; ++i) row.word.erase(i, 1);
+            if (id == Update)
+            {
+                std::wstring original = rows[index].word;
+                for (size_t i = 0; (i = original.find(L"\r\n", i)) != std::wstring::npos; ++i) original.erase(i, 1);
+                if (original == row.word) row.word = rows[index].word;
+            }
+            const auto score = Trim(GetWindowTextString(GetDlgItem(hwnd, Score)));
+            wchar_t* end = nullptr;
+            errno = 0;
+            row.score = std::wcstol(score.c_str(), &end, 10);
+            if (errno == ERANGE || score.empty() || *end || row.reading.empty() || Trim(row.word).empty())
+                throw Error::InvalidBackup;
+            if (id == Add) next.rows.push_back(row);
+            else next.rows[index] = row;
+        }
+        SaveTemplates(next);
+        state->store = std::move(next);
+        Refresh(hwnd, *state);
+        return TRUE;
+    }
+    catch (Error error)
+    {
+        const auto text = error == Error::InvalidBackup ? label(L"読み、本文、スコア、重複、ファイル形式を確認してください。",
+            L"Check reading, text, score, duplicates and file format.") :
+            error == Error::Empty ? label(L"定型文がありません。", L"No templates.") : DictionaryError(state->owner, error);
+        MessageBoxW(hwnd, text.c_str(), title, MB_OK|MB_ICONERROR);
+    }
+    catch (const std::exception&) { MessageBoxW(hwnd, DictionaryError(state->owner, Error::File).c_str(), title, MB_OK|MB_ICONERROR); }
+    return TRUE;
+}
+
+void Open(HWND owner)
+{
+    struct alignas(DWORD) EmptyDialog { DLGTEMPLATE header; WORD menu, windowClass, title; } dialog{};
+    dialog.header.style = WS_POPUP | WS_CAPTION | WS_SYSMENU | DS_MODALFRAME | DS_CENTER;
+    dialog.header.cx = 285;
+    dialog.header.cy = 230;
+    try
+    {
+        State state{owner, LoadTemplates(), GetCurrentUiLanguage(owner), GetWindowState(owner)->uiFont};
+        if (DialogBoxIndirectParamW(GetModuleHandleW(nullptr), &dialog.header, owner, Proc,
+                                    reinterpret_cast<LPARAM>(&state)) == -1) throw Error::File;
+    }
+    catch (...)
+    {
+        MessageBoxW(owner, UiText(GetCurrentUiLanguage(owner), L"定型文を開けませんでした。保存ファイルを確認してください。",
+            L"Cannot open templates. Check the saved file."), L"Sumire", MB_OK|MB_ICONERROR);
+    }
+}
+}
+
+namespace HistoryEditor {
+using namespace AndroidUserDictionary;
+enum Id { Symbols=401, Clips, Prompts, List, Title, Body, Add, Revise, Toggle, Remove, Copy, Input, Run, Output, Note };
+struct State {
+    HWND owner;
+    std::wstring language;
+    HFONT font;
+    History store;
+    DeferredRequestScope::Token token;
+    uint64_t request=0;
+    std::wstring text,instruction;
+};
+void Stop(HWND h,State& s){
+    if(s.token)s.token->store(true);
+    s.token.reset();
+    KillTimer(h,1);
+    SetDlgItemTextW(h,Run,UiText(s.language,L"実行",L"Run"));
+}
+void ShowRows(HWND h,State& s){
+    Stop(h,s);
+    const auto label=[&](auto ja,auto en){return UiText(s.language,ja,en);};
+    auto k=s.store.kind;
+    bool ai=k==Collection::Prompts;
+    for(int id:{Title,Input,Run,Output,Revise})ShowWindow(GetDlgItem(h,id),ai?SW_SHOWNA:SW_HIDE);
+    ShowWindow(GetDlgItem(h,Toggle),k==Collection::Symbols?SW_HIDE:SW_SHOWNA);
+    SetDlgItemTextW(h,Toggle,ai?label(L"有効切替",L"Enable/off"):label(L"固定切替",L"Pin/unpin"));
+    SetDlgItemTextW(h,Add,k==Collection::Clipboard?label(L"貼付・追加",L"Paste/add"):label(L"追加",L"Add"));
+    SetDlgItemTextW(h,Note,ai?label(L"名称と指示文を登録し、下の入力欄に文章を入れて実行します。",L"Set title and prompt, then run on the text below."):
+        k==Collection::Clipboard?label(L"「貼付・追加」で現在のテキストを保存します。自動収集はしません。",L"Paste/add saves clipboard text only when clicked."):
+        label(L"きごう・えもじ・かおもじで変換。手動追加は記号として登録します。",L"Convert きごう, えもじ or かおもじ. Add saves a symbol."));
+    SendDlgItemMessageW(h,List,LB_RESETCONTENT,0,0);
+    for(auto& row:s.store.rows){
+        auto title=(row.pinned?std::wstring(L"★ "):row.enabled?std::wstring():std::wstring(L"OFF "))+
+            row.type+L"   "+row.title.substr(0,100);
+        for(auto& ch:title)if(ch==L'\r'||ch==L'\n'||ch==L'\t')ch=L' ';
+        SendDlgItemMessageW(h,List,LB_ADDSTRING,0,reinterpret_cast<LPARAM>(title.c_str()));
+    }
+    for(int id:{Title,Body,Input,Output})SetDlgItemTextW(h,id,L"");
+}
+void CopyValue(HWND h,const std::wstring& value,const std::string& png){
+    DWORD size=0;
+    UINT format=CF_UNICODETEXT;
+    if(!png.empty()){
+        format=RegisterClipboardFormatW(L"PNG");
+        if(!format||!CryptStringToBinaryA(png.data(),static_cast<DWORD>(png.size()),CRYPT_STRING_BASE64,nullptr,&size,nullptr,nullptr)||size<8)throw Error::InvalidBackup;
+    }else{
+        if(value.empty())throw Error::Empty;
+        size=static_cast<DWORD>((value.size()+1)*sizeof(wchar_t));
+    }
+    auto data=GlobalAlloc(GMEM_MOVEABLE,size);
+    auto ptr=data?GlobalLock(data):nullptr;
+    if(!ptr){if(data)GlobalFree(data);throw Error::File;}
+    bool valid=true;
+    if(png.empty())memcpy(ptr,value.c_str(),size);
+    else valid=CryptStringToBinaryA(png.data(),static_cast<DWORD>(png.size()),CRYPT_STRING_BASE64,
+        static_cast<BYTE*>(ptr),&size,nullptr,nullptr)&&memcmp(ptr,"\x89PNG\r\n\x1a\n",8)==0;
+    GlobalUnlock(data);
+    if(valid&&OpenClipboard(h)){
+        bool ok=EmptyClipboard()&&SetClipboardData(format,data);
+        CloseClipboard();
+        if(ok)return;
+    }
+    GlobalFree(data);
+    throw Error::File;
+}
+std::wstring ClipboardText(HWND h){
+    if(!OpenClipboard(h))throw Error::Busy;
+    struct Close{~Close(){CloseClipboard();}} close;
+    HANDLE mem=GetClipboardData(CF_UNICODETEXT);
+    if(!mem)throw Error::Empty;
+    auto p=static_cast<const wchar_t*>(GlobalLock(mem));
+    if(!p)throw Error::File;
+    struct Unlock{HANDLE h;~Unlock(){GlobalUnlock(h);}} unlock{mem};
+    size_t capacity=GlobalSize(mem)/sizeof(wchar_t);
+    size_t length=wcsnlen(p,capacity);
+    if(!length||length>=capacity||length>32767)throw Error::Limit;
+    return {p,length};
+}
+INT_PTR CALLBACK Proc(HWND h,UINT msg,WPARAM wp,LPARAM lp){
+    if(msg==WM_INITDIALOG)SetWindowLongPtrW(h,DWLP_USER,lp);
+    auto state=reinterpret_cast<State*>(GetWindowLongPtrW(h,DWLP_USER));
+    if(!state)return FALSE;
+    auto& s=*state;
+    const auto label=[&](auto ja,auto en){return UiText(s.language,ja,en);};
+    auto get=[&](int id){return GetWindowTextString(GetDlgItem(h,id));};
+    try{
+        if(msg==WM_INITDIALOG){
+            SetWindowTextW(h,label(L"履歴・AI",L"History / AI"));
+            RECT rect{0,0,570,546};
+            AdjustWindowRectEx(&rect,static_cast<DWORD>(GetWindowLongPtrW(h,GWL_STYLE)),FALSE,static_cast<DWORD>(GetWindowLongPtrW(h,GWL_EXSTYLE)));
+            SetWindowPos(h,nullptr,0,0,rect.right-rect.left,rect.bottom-rect.top,SWP_NOACTIVATE|SWP_NOMOVE|SWP_NOZORDER);
+            auto ctl=[&](int id,int x,int y,int w,int height,const wchar_t* text,const wchar_t* type=L"BUTTON",DWORD style=0){
+                HWND child=CreateWindowW(type,text,WS_CHILD|WS_VISIBLE|WS_TABSTOP|style,x,y,w,height,h,ControlMenu(id),nullptr,nullptr);
+                SendMessageW(child,WM_SETFONT,reinterpret_cast<WPARAM>(s.font),FALSE);
+            };
+            ctl(Symbols,14,12,146,30,label(L"記号履歴",L"Symbols"));
+            ctl(Clips,168,12,182,30,label(L"クリップボード履歴",L"Clipboard"));
+            ctl(Prompts,358,12,198,30,label(L"Gemma 指示文",L"Gemma prompts"));
+            ctl(Note,14,50,542,24,L"",L"STATIC");
+            ctl(List,14,78,542,125,L"",L"LISTBOX",WS_BORDER|WS_VSCROLL|LBS_NOTIFY|LBS_NOINTEGRALHEIGHT);
+            ctl(Title,14,211,542,26,L"",L"EDIT",WS_BORDER|ES_AUTOHSCROLL);
+            DWORD edit=WS_BORDER|ES_MULTILINE|ES_WANTRETURN|WS_VSCROLL|ES_AUTOVSCROLL;
+            ctl(Body,14,245,542,82,L"",L"EDIT",edit);
+            ctl(Add,14,335,106,28,L"");
+            ctl(Revise,128,335,96,28,label(L"更新",L"Update"));
+            ctl(Toggle,232,335,108,28,L"");
+            ctl(Remove,348,335,96,28,label(L"削除",L"Remove"));
+            ctl(Copy,452,335,104,28,label(L"コピー",L"Copy"));
+            ctl(Input,14,374,426,60,L"",L"EDIT",edit);
+            ctl(Run,450,374,106,30,L"");
+            ctl(Output,14,440,542,54,L"",L"EDIT",edit|ES_READONLY);
+            ctl(IDCANCEL,450,503,106,30,label(L"閉じる",L"Close"));
+            ShowRows(h,s);
+            SettingsTheme::Attach(h);
+            return TRUE;
+        }
+        if(msg==WM_DESTROY){Stop(h,s);return FALSE;}
+        if(msg!=WM_COMMAND && msg!=WM_TIMER)return FALSE;
+        int id=msg==WM_TIMER?Run:LOWORD(wp);
+        if(id==IDCANCEL){Stop(h,s);EndDialog(h,0);return TRUE;}
+        if(msg==WM_COMMAND&&id>=Symbols&&id<=Prompts){
+            auto kind=static_cast<Collection>(id-Symbols);
+            s.store=LoadHistory(kind);ShowRows(h,s);return TRUE;
+        }
+        auto k=s.store.kind;
+        auto idx=static_cast<size_t>(SendDlgItemMessageW(h,List,LB_GETCURSEL,0,0));
+        auto& rows=s.store.rows;
+        auto row=idx<rows.size()?&rows[idx]:nullptr;
+        if(id==List&&row&&HIWORD(wp)==LBN_SELCHANGE){
+            Stop(h,s);
+            SetDlgItemTextW(h,Title,row->title.c_str());
+            auto body=row->body;
+            if(body.empty()&&k==Collection::Clipboard)
+                body=row->png.empty()?label(L"本体ファイルなし。プレビューのみ",L"Preview only, file missing"):L"PNG";
+            SetDlgItemTextW(h,Body,body.c_str());
+            SetDlgItemTextW(h,Output,L"");
+            return TRUE;
+        }
+        if(id==Copy){
+            if(k==Collection::Clipboard&&row)CopyValue(h,row->body,row->png);
+            else CopyValue(h,get(Body),{});
+            return TRUE;
+        }
+        if(id==Run){
+            if(msg==WM_TIMER && (wp!=1||!s.token))return FALSE;
+            if(msg==WM_COMMAND){
+                if(s.token){Stop(h,s);return TRUE;}
+                if(row&&(!row->enabled||row->type!=L"TEXT"))throw Error::InvalidBackup;
+                s.text=get(Input);s.instruction=get(Body);
+                if(s.text.empty()||s.instruction.empty()||s.text.size()>1024||s.instruction.size()>4096)throw Error::Limit;
+                s.token=std::make_shared<std::atomic<bool>>(false);
+                s.request=DeferredRequestScope::NewId();
+                SetDlgItemTextW(h,Output,L"");
+            }
+            DeferredRequestScope scope(s.request,msg==WM_TIMER,s.token);
+            auto value=AndroidAiPrompt(GetModuleDirectory()/L"SumireDesktopAi.exe",s.text,s.instruction);
+            if(scope.pending){
+                SetDlgItemTextW(h,Run,label(L"中断",L"Stop"));
+                if(msg==WM_COMMAND&&!SetTimer(h,1,80,nullptr))throw Error::File;
+            }else{
+                Stop(h,s);
+                SetDlgItemTextW(h,Output,value.empty()?label(L"生成できません。SUMIRE_AI_MODEL とモデルを確認してください。",L"Check SUMIRE_AI_MODEL and the local model."):value.c_str());
+            }
+            return TRUE;
+        }
+        if(id==Add){
+            HistoryItem r;
+            r.body=k==Collection::Clipboard?ClipboardText(h):get(Body);
+            r.type=k==Collection::Symbols?L"SYMBOL":L"TEXT";
+            r.title=k==Collection::Prompts?get(Title):r.body.substr(0,150);
+            if(!r.title.empty()&&r.title.back()>=0xd800&&r.title.back()<=0xdbff)r.title.pop_back();
+            if(r.body.empty()||r.title.empty()||(k==Collection::Symbols&&r.body.size()>256))throw Error::Empty;
+            AddHistory(s.store,r);
+        }else if(id==Revise&&row&&k==Collection::Prompts){
+            if(get(Title).empty()||get(Body).empty())throw Error::Empty;
+            row->title=get(Title);row->body=get(Body);
+        }else if(id==Toggle&&row){
+            if(k==Collection::Clipboard)row->pinned=!row->pinned;
+            else row->enabled=!row->enabled;
+        }else if(id==Remove&&row){
+            if(MessageBoxW(h,label(L"選択した項目を削除しますか？",L"Remove this item?"),L"Sumire",MB_YESNO|MB_DEFBUTTON2)!=IDYES)return TRUE;
+            rows.erase(rows.begin()+idx);
+        }else return FALSE;
+        SaveHistory(s.store);
+        s.store=LoadHistory(k);
+        ShowRows(h,s);
+        return TRUE;
+    }catch(...){
+        Stop(h,s);
+        try{s.store=LoadHistory(s.store.kind);ShowRows(h,s);}catch(...){}
+        MessageBoxW(h,label(L"処理できません。内容、長さ、データ形式を確認してください。AI 実行は有効なテキスト指示文のみです。",L"Check data, length and format. Only enabled text prompts can run."),L"Sumire",MB_ICONWARNING);
+        return TRUE;
+    }
+}
+void Open(HWND owner){
+    struct alignas(DWORD) EmptyDialog{DLGTEMPLATE header;WORD menu,cls,title;} dialog{};
+    dialog.header.style=WS_POPUP|WS_CAPTION|WS_SYSMENU|DS_MODALFRAME|DS_CENTER;
+    dialog.header.cx=300;dialog.header.cy=280;
+    try{
+        State state{owner,GetCurrentUiLanguage(owner),GetWindowState(owner)->uiFont,LoadHistory(Collection::Symbols)};
+        DialogBoxIndirectParamW(GetModuleHandleW(nullptr),&dialog.header,owner,Proc,reinterpret_cast<LPARAM>(&state));
+    }catch(...){MessageBoxW(owner,L"Cannot load history.",L"Sumire",MB_ICONERROR);}
+}
 }
 
 void BrowseDictionarySourceFile(HWND hwnd)
@@ -1914,13 +2443,17 @@ LRESULT CALLBACK WindowProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lPara
                 nullptr,
                 nullptr,
                 nullptr);
+            CreateWindowW(L"BUTTON", UiText(state->uiLanguage,
+                L"かな入力（JIS 配列）を使う", L"Use direct kana input (JIS layout)"),
+                WS_CHILD | WS_VISIBLE | BS_AUTOCHECKBOX | WS_TABSTOP, 280, 12, 340, 22,
+                hwnd, ControlMenu(IdCheckJisKana), nullptr, nullptr);
             state->liveConversion = CreateWindowW(
                 L"BUTTON",
                 UiText(state->uiLanguage, L"ライブ変換プレビューを有効にする", L"Enable live conversion preview"),
                 WS_CHILD | WS_VISIBLE | BS_AUTOCHECKBOX,
                 16,
                 44,
-                240,
+                256,
                 22,
                 hwnd,
                 ControlMenu(IdCheckLiveConversion),
@@ -1969,7 +2502,7 @@ LRESULT CALLBACK WindowProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lPara
                 WS_CHILD | WS_VISIBLE,
                 280,
                 76,
-                72,
+                104,
                 20,
                 hwnd,
                 nullptr,
@@ -1979,7 +2512,7 @@ LRESULT CALLBACK WindowProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lPara
                 WC_COMBOBOXW,
                 L"",
                 WS_CHILD | WS_VISIBLE | WS_BORDER | CBS_DROPDOWNLIST | WS_VSCROLL,
-                360,
+                392,
                 74,
                 140,
                 120,
@@ -2057,7 +2590,7 @@ LRESULT CALLBACK WindowProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lPara
                 WS_CHILD | WS_VISIBLE | BS_AUTOCHECKBOX,
                 280,
                 178,
-                190,
+                340,
                 22,
                 hwnd,
                 ControlMenu(IdCheckZenzServiceEnabled),
@@ -2067,9 +2600,9 @@ LRESULT CALLBACK WindowProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lPara
                 L"STATIC",
                 L"",
                 WS_CHILD | WS_VISIBLE,
-                472,
-                180,
-                148,
+                160,
+                150,
+                460,
                 20,
                 hwnd,
                 nullptr,
@@ -2284,7 +2817,7 @@ LRESULT CALLBACK WindowProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lPara
                 WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON,
                 282,
                 520,
-                100,
+                112,
                 28,
                 hwnd,
                 ControlMenu(IdButtonAddOrUpdateDictionary),
@@ -2294,7 +2827,7 @@ LRESULT CALLBACK WindowProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lPara
                 L"BUTTON",
                 UiText(state->uiLanguage, L"削除", L"Remove"),
                 WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON,
-                392,
+                402,
                 520,
                 80,
                 28,
@@ -2306,9 +2839,9 @@ LRESULT CALLBACK WindowProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lPara
                 L"BUTTON",
                 UiText(state->uiLanguage, L"選択をビルド", L"Build selected"),
                 WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON,
-                482,
+                490,
                 520,
-                138,
+                130,
                 28,
                 hwnd,
                 ControlMenu(IdButtonBuildSelected),
@@ -2318,9 +2851,9 @@ LRESULT CALLBACK WindowProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lPara
                 L"BUTTON",
                 UiText(state->uiLanguage, L"すべてビルド", L"Build all"),
                 WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON,
-                482,
+                490,
                 554,
-                138,
+                130,
                 28,
                 hwnd,
                 ControlMenu(IdButtonBuildAll),
@@ -2329,11 +2862,11 @@ LRESULT CALLBACK WindowProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lPara
 
             CreateWindowW(
                 L"BUTTON",
-                UiText(state->uiLanguage, L"アンインストール...", L"Uninstall..."),
+                UiText(state->uiLanguage, L"アンインストール…", L"Uninstall..."),
                 WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON,
                 16,
                 644,
-                120,
+                200,
                 28,
                 hwnd,
                 ControlMenu(IdButtonUninstall),
@@ -2341,17 +2874,30 @@ LRESULT CALLBACK WindowProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lPara
                 nullptr);
             CreateWindowW(
                 L"BUTTON",
-                L"Keymap...",
+                UiText(state->uiLanguage, L"キーマップ…", L"Keymap..."),
                 WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON,
-                150,
+                224,
                 644,
-                120,
+                102,
                 28,
                 hwnd,
                 ControlMenu(IdButtonKeymap),
                 nullptr,
                 nullptr);
 
+            CreateWindowW(L"STATIC", UiText(state->uiLanguage, L"Android ユーザー辞書", L"Android user dictionary"),
+                WS_CHILD | WS_VISIBLE, 16, 559, 180, 22, hwnd, nullptr, nullptr, nullptr);
+            CreateWindowW(L"BUTTON", UiText(state->uiLanguage, L"読み込み...", L"Import..."),
+                WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_PUSHBUTTON, 198, 554, 90, 28,
+                hwnd, ControlMenu(IdAndroidImport), nullptr, nullptr);
+            CreateWindowW(L"BUTTON", UiText(state->uiLanguage, L"書き出し...", L"Export..."),
+                WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_PUSHBUTTON, 294, 554, 90, 28,
+                hwnd, ControlMenu(IdAndroidExport), nullptr, nullptr);
+            CreateWindowW(L"BUTTON", UiText(state->uiLanguage, L"定型文…", L"Templates…"),
+                WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_PUSHBUTTON, 390, 554, 94, 28,
+                hwnd, ControlMenu(IdTemplates), nullptr, nullptr);
+
+            CreateWindowW(L"BUTTON",UiText(state->uiLanguage,L"履歴・AI…",L"History / AI…"),WS_CHILD|WS_VISIBLE|WS_TABSTOP,334,644,108,28,hwnd,ControlMenu(IdHistory),nullptr,nullptr);
             state->status = CreateWindowW(
                 L"STATIC",
                 L"",
@@ -2390,7 +2936,15 @@ LRESULT CALLBACK WindowProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lPara
                 nullptr,
                 nullptr);
 
+            state->uiFont = CreateFontW(-14, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
+                OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, DEFAULT_PITCH, L"Yu Gothic UI");
+            if (state->uiFont)
+            {
+                for (HWND child = GetWindow(hwnd, GW_CHILD); child; child = GetWindow(child, GW_HWNDNEXT))
+                    SendMessageW(child, WM_SETFONT, reinterpret_cast<WPARAM>(state->uiFont), FALSE);
+            }
             LoadSettingsIntoWindow(hwnd);
+            SettingsTheme::Attach(hwnd, state->zenzWarning);
         }
         return 0;
 
@@ -2405,6 +2959,16 @@ LRESULT CALLBACK WindowProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lPara
             return 0;
         case IdButtonBrowseDictionarySource:
             BrowseDictionarySourceFile(hwnd);
+            return 0;
+        case IdHistory:
+            HistoryEditor::Open(hwnd);
+            return 0;
+        case IdTemplates:
+            TemplateEditor::Open(hwnd);
+            return 0;
+        case IdAndroidImport:
+        case IdAndroidExport:
+            TransferAndroidDictionary(hwnd, LOWORD(wParam) == IdAndroidImport);
             return 0;
         case IdButtonAddOrUpdateDictionary:
             AddOrUpdateDictionaryProfile(hwnd);
@@ -2515,24 +3079,12 @@ LRESULT CALLBACK WindowProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lPara
                 state->buildWorker.join();
             }
 
+            if (state && state->uiFont) DeleteObject(state->uiFont);
             delete state;
             SetWindowState(hwnd, nullptr);
             PostQuitMessage(0);
         }
         return 0;
-
-    case WM_CTLCOLORSTATIC:
-        {
-            WindowState* state = GetWindowState(hwnd);
-            if (state != nullptr && reinterpret_cast<HWND>(lParam) == state->zenzWarning)
-            {
-                HDC dc = reinterpret_cast<HDC>(wParam);
-                SetTextColor(dc, RGB(180, 32, 32));
-                SetBkMode(dc, TRANSPARENT);
-                return reinterpret_cast<LRESULT>(GetSysColorBrush(COLOR_WINDOW));
-            }
-        }
-        break;
 
     default:
         break;

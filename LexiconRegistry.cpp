@@ -1,6 +1,7 @@
 #include "LexiconRegistry.h"
 
 #include <algorithm>
+#include <cstdint>
 
 #include "ILexicon.h"
 
@@ -113,4 +114,28 @@ bool LexiconRegistry::IsSameEntry(const LexiconEntry& lhs, const LexiconEntry& r
         lhs.leftId == rhs.leftId &&
         lhs.rightId == rhs.rightId &&
         lhs.posId == rhs.posId;
+}
+
+void LexiconRegistry::LookupPrediction(const std::wstring& reading, std::vector<LexiconEntry>* out) const
+{
+    if (!out) return;
+    out->clear();
+    for (const auto& lexicon : _lexicons)
+    {
+        std::vector<LexiconEntry> entries;
+        lexicon->LookupPrediction(reading, &entries);
+        AppendUnique(out, entries);
+    }
+    std::sort(out->begin(), out->end(), [](const LexiconEntry& a, const LexiconEntry& b) {
+        const int64_t ac = static_cast<int64_t>(a.wordCost) + 500LL * static_cast<int64_t>(a.reading.size());
+        const int64_t bc = static_cast<int64_t>(b.wordCost) + 500LL * static_cast<int64_t>(b.reading.size());
+        if (ac != bc) return ac < bc;
+        if (a.reading != b.reading) return a.reading < b.reading;
+        return a.surface < b.surface;
+    });
+    if (out->size() > 12) out->resize(12);
+}
+
+void LexiconRegistry::LookupExternalPrefix(const std::wstring& reading,size_t start,std::vector<LexiconEntry>* out) const {
+    if(!out)return;out->clear();for(const auto& lexicon:_lexicons){if(lexicon->GetKind()==DictionaryKind::System)continue;std::vector<LexiconEntry> entries;lexicon->LookupPrefix(reading,start,&entries);AppendUnique(out,entries);}
 }

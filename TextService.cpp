@@ -14,6 +14,8 @@
 #include "Globals.h"
 #include "TextService.h"
 #include "CandidateList.h"
+#include "CandidateTheme.h"
+#include "AndroidUserDictionary.h"
 #include "EditSession.h"
 #include "LanguageBar.h"
 #include "SumireSettingsStore.h"
@@ -23,6 +25,7 @@ extern const GUID GUID_LBI_INPUTMODE;
 namespace
 {
 constexpr UINT WM_SUMIRE_LIVE_CONVERSION_READY = WM_APP + 0x120;
+constexpr UINT_PTR kDeferredCandidatesTimer=1;
 const wchar_t kLiveConversionWindowClassName[] = L"SumireLiveConversionWindow";
 const wchar_t kLiveConversionSourceViewWindowClassName[] = L"SumireLiveConversionSourceViewWindow";
 constexpr auto kLiveConversionDebounce = std::chrono::milliseconds(45);
@@ -114,6 +117,7 @@ LRESULT CALLBACK LiveConversionWindowProc(HWND hwnd, UINT message, WPARAM wParam
     }
 
     CTextService* textService = reinterpret_cast<CTextService*>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
+    if(message==WM_TIMER&&wParam==kDeferredCandidatesTimer&&textService){textService->_PollDeferredCandidates();return 0;}
     if (message == WM_SUMIRE_LIVE_CONVERSION_READY && textService != nullptr)
     {
         textService->_ApplyCompletedLiveConversionPreview();
@@ -140,11 +144,18 @@ LRESULT CALLBACK LiveConversionSourceViewWindowProc(HWND hwnd, UINT message, WPA
 
     switch (message)
     {
+    case WM_THEMECHANGED:
+    case WM_SETTINGCHANGE:
+    case WM_SYSCOLORCHANGE:
+        InvalidateRect(hwnd, nullptr, FALSE);
+        break;
     case WM_PAINT:
         {
             PAINTSTRUCT ps = {};
             HDC hdc = BeginPaint(hwnd, &ps);
-            textService->_PaintLiveConversionSourceView(hdc, ps.rcPaint);
+            RECT bounds = {};
+            GetClientRect(hwnd, &bounds);
+            textService->_PaintLiveConversionSourceView(hdc, bounds);
             EndPaint(hwnd, &ps);
         }
         return 0;
@@ -771,14 +782,21 @@ BOOL CTextService::_InitLiveConversionAsync()
         return FALSE;
     }
 
-    _liveConversionWorkerRunning = true;
+    {
+        std::lock_guard<std::mutex> lock(_liveConversionMutex);
+        if (!_liveConversionConverter && _kanaKanjiConverter)
+            _liveConversionConverter = std::make_shared<const KanaKanjiConverter>(*_kanaKanjiConverter);
+        _liveConversionWorkerRunning = true;
+    }
     _liveConversionWorker = std::thread([this]()
     {
         for (;;)
         {
             std::wstring reading;
             std::wstring leftContext;
+            std::wstring rightContext;
             std::uint64_t version = 0;
+            std::shared_ptr<const KanaKanjiConverter> converter;
             std::chrono::steady_clock::time_point requestedAt;
             {
                 std::unique_lock<std::mutex> lock(_liveConversionMutex);
@@ -812,6 +830,8 @@ BOOL CTextService::_InitLiveConversionAsync()
 
                 reading = _liveConversionPendingReading;
                 leftContext = _liveConversionPendingLeftContext;
+                rightContext = _liveConversionPendingRightContext;
+                converter = _liveConversionConverter;
                 _liveConversionHasPendingRequest = false;
             }
 
@@ -821,20 +841,23 @@ BOOL CTextService::_InitLiveConversionAsync()
                 {
                     break;
                 }
+                if (!converter || version != _liveConversionLatestRequestedVersion) continue;
                 ++_liveConversionActiveJobs;
             }
 
-            std::thread([this, reading, leftContext, version]()
+            [this, reading, leftContext, rightContext, version, converter]()
             {
-                const bool zenzEnabled = _kanaKanjiConverter.IsZenzEnabled();
+                try {
+                const bool zenzEnabled = converter->IsZenzEnabled();
                 bool shouldNotify = false;
-                if (!zenzEnabled)
+                // Always publish dictionary conversion first; AI may be unavailable.
                 {
                     KanaKanjiConverter::ConvertOptions convertOptions;
                     convertOptions.leftContext = leftContext;
+                    convertOptions.rightContext = rightContext;
                     convertOptions.useZenz = false;
                     convertOptions.zenzOnly = false;
-                    ConversionResult inlineResult = _kanaKanjiConverter.Convert(reading, [this, version]()
+                    ConversionResult inlineResult = converter->Convert(reading, [this, version]()
                     {
                         std::lock_guard<std::mutex> lock(_liveConversionMutex);
                         return !_liveConversionWorkerRunning ||
@@ -846,10 +869,11 @@ BOOL CTextService::_InitLiveConversionAsync()
                         if (_liveConversionWorkerRunning &&
                             version == _liveConversionLatestRequestedVersion &&
                             reading == _liveConversionLatestRequestedReading &&
-                            leftContext == _liveConversionLatestRequestedLeftContext)
+                            leftContext == _liveConversionLatestRequestedLeftContext && rightContext == _liveConversionLatestRequestedRightContext)
                         {
                             _liveConversionCompletedReading = reading;
                             _liveConversionCompletedLeftContext = leftContext;
+                            _liveConversionCompletedRightContext = rightContext;
                             _liveConversionCompletedCandidates = std::move(inlineResult.candidates);
                             _liveConversionCompletedVersion = version;
                             _liveConversionCompletedIsFinal = true;
@@ -863,13 +887,15 @@ BOOL CTextService::_InitLiveConversionAsync()
                     }
                 }
 
+                shouldNotify = false;
                 if (zenzEnabled)
                 {
                     KanaKanjiConverter::ConvertOptions zenzOptions;
                     zenzOptions.useZenz = true;
                     zenzOptions.zenzOnly = true;
                     zenzOptions.leftContext = leftContext;
-                    ConversionResult zenzResult = _kanaKanjiConverter.Convert(reading, [this, version]()
+                    zenzOptions.rightContext = rightContext;
+                    ConversionResult zenzResult = converter->Convert(reading, [this, version]()
                     {
                         std::lock_guard<std::mutex> lock(_liveConversionMutex);
                         return !_liveConversionWorkerRunning ||
@@ -880,17 +906,19 @@ BOOL CTextService::_InitLiveConversionAsync()
                     if (_liveConversionWorkerRunning &&
                         version == _liveConversionLatestRequestedVersion &&
                         reading == _liveConversionLatestRequestedReading &&
-                        leftContext == _liveConversionLatestRequestedLeftContext &&
+                        leftContext == _liveConversionLatestRequestedLeftContext && rightContext == _liveConversionLatestRequestedRightContext &&
                         !zenzResult.candidates.empty() &&
                         !zenzResult.candidates[0].surface.empty())
                     {
                         _liveZenzCandidateReading = reading;
                         _liveZenzCandidateLeftContext = leftContext;
+                        _liveZenzCandidateRightContext = rightContext;
                         _liveZenzCandidateSurface = zenzResult.candidates[0].surface;
                         _liveZenzCandidateVersion = version;
                         _liveZenzCandidateHasFinal = true;
                         _liveConversionCompletedReading = reading;
                         _liveConversionCompletedLeftContext = leftContext;
+                            _liveConversionCompletedRightContext = rightContext;
                         _liveConversionCompletedCandidates = std::move(zenzResult.candidates);
                         _liveConversionCompletedVersion = version;
                         _liveConversionCompletedIsFinal = true;
@@ -903,6 +931,14 @@ BOOL CTextService::_InitLiveConversionAsync()
                     PostMessageW(_liveConversionWindow, WM_SUMIRE_LIVE_CONVERSION_READY, 0, 0);
                 }
 
+                } catch (...) {
+                    // Never terminate the TSF host if a background conversion throws.
+                    std::lock_guard<std::mutex> lock(_liveConversionMutex);
+                    if (version == _liveConversionLatestRequestedVersion) {
+                        _liveConversionCompletedVersion = version;
+                        _liveConversionCompletedIsFinal = true;
+                    }
+                }
                 {
                     std::lock_guard<std::mutex> lock(_liveConversionMutex);
                     if (_liveConversionActiveJobs > 0)
@@ -911,7 +947,7 @@ BOOL CTextService::_InitLiveConversionAsync()
                     }
                 }
                 _liveConversionCv.notify_all();
-            }).detach();
+            }();
         }
     });
 
@@ -925,15 +961,15 @@ void CTextService::_UninitLiveConversionAsync()
         _liveConversionWorkerRunning = false;
         _liveConversionHasPendingRequest = false;
         _liveConversionPendingReading.clear();
-        _liveConversionPendingLeftContext.clear();
+        _liveConversionPendingLeftContext.clear(); _liveConversionPendingRightContext.clear();
         _liveConversionLatestRequestedReading.clear();
-        _liveConversionLatestRequestedLeftContext.clear();
+        _liveConversionLatestRequestedLeftContext.clear(); _liveConversionLatestRequestedRightContext.clear();
         _liveConversionCompletedReading.clear();
-        _liveConversionCompletedLeftContext.clear();
+        _liveConversionCompletedLeftContext.clear(); _liveConversionCompletedRightContext.clear();
         _liveConversionCompletedCandidates.clear();
         _liveConversionCompletedIsFinal = false;
         _liveZenzCandidateReading.clear();
-        _liveZenzCandidateLeftContext.clear();
+        _liveZenzCandidateLeftContext.clear(); _liveZenzCandidateRightContext.clear();
         _liveZenzCandidateSurface.clear();
         _liveZenzCandidateVersion = 0;
         _liveZenzCandidateHasFinal = false;
@@ -951,6 +987,7 @@ void CTextService::_UninitLiveConversionAsync()
         {
             return _liveConversionActiveJobs == 0;
         });
+        _liveConversionConverter.reset();
     }
 
     if (_liveConversionWindow != NULL)
@@ -960,7 +997,7 @@ void CTextService::_UninitLiveConversionAsync()
     }
 }
 
-void CTextService::_QueueLiveConversionRequest(const std::wstring& reading, const std::wstring& leftContext)
+void CTextService::_QueueLiveConversionRequest(const std::wstring& reading, const std::wstring& leftContext,const std::wstring& rightContext)
 {
     std::lock_guard<std::mutex> lock(_liveConversionMutex);
     if (!_liveConversionWorkerRunning)
@@ -969,13 +1006,13 @@ void CTextService::_QueueLiveConversionRequest(const std::wstring& reading, cons
     }
 
     if (reading == _liveConversionLatestRequestedReading &&
-        leftContext == _liveConversionLatestRequestedLeftContext &&
+        leftContext == _liveConversionLatestRequestedLeftContext && rightContext == _liveConversionLatestRequestedRightContext &&
         (_liveConversionHasPendingRequest ||
             (_liveConversionCompletedReading == reading &&
-                _liveConversionCompletedLeftContext == leftContext) ||
+                _liveConversionCompletedLeftContext == leftContext && _liveConversionCompletedRightContext == rightContext) ||
             (_liveZenzCandidateHasFinal &&
                 _liveZenzCandidateReading == reading &&
-                _liveZenzCandidateLeftContext == leftContext)))
+                _liveZenzCandidateLeftContext == leftContext && _liveZenzCandidateRightContext == rightContext)))
     {
         return;
     }
@@ -983,8 +1020,10 @@ void CTextService::_QueueLiveConversionRequest(const std::wstring& reading, cons
     ++_liveConversionLatestRequestedVersion;
     _liveConversionLatestRequestedReading = reading;
     _liveConversionLatestRequestedLeftContext = leftContext;
+    _liveConversionLatestRequestedRightContext = rightContext;
     _liveConversionPendingReading = reading;
     _liveConversionPendingLeftContext = leftContext;
+    _liveConversionPendingRightContext = rightContext;
     _liveConversionLatestRequestedAt = std::chrono::steady_clock::now();
     _liveConversionHasPendingRequest = true;
     _liveConversionCv.notify_one();
@@ -995,18 +1034,18 @@ void CTextService::_CancelLiveConversionRequests()
     std::lock_guard<std::mutex> lock(_liveConversionMutex);
     ++_liveConversionLatestRequestedVersion;
     _liveConversionLatestRequestedReading.clear();
-    _liveConversionLatestRequestedLeftContext.clear();
+    _liveConversionLatestRequestedLeftContext.clear(); _liveConversionLatestRequestedRightContext.clear();
     _liveConversionPendingReading.clear();
-    _liveConversionPendingLeftContext.clear();
+    _liveConversionPendingLeftContext.clear(); _liveConversionPendingRightContext.clear();
     _liveConversionHasPendingRequest = false;
     _liveConversionLatestRequestedAt = std::chrono::steady_clock::time_point();
     _liveConversionCompletedReading.clear();
-    _liveConversionCompletedLeftContext.clear();
+    _liveConversionCompletedLeftContext.clear(); _liveConversionCompletedRightContext.clear();
     _liveConversionCompletedCandidates.clear();
     _liveConversionCompletedVersion = 0;
     _liveConversionCompletedIsFinal = false;
     _liveZenzCandidateReading.clear();
-    _liveZenzCandidateLeftContext.clear();
+    _liveZenzCandidateLeftContext.clear(); _liveZenzCandidateRightContext.clear();
     _liveZenzCandidateSurface.clear();
     _liveZenzCandidateVersion = 0;
     _liveZenzCandidateHasFinal = false;
@@ -1015,6 +1054,7 @@ void CTextService::_CancelLiveConversionRequests()
 bool CTextService::_CanUseLiveConversionPreview() const
 {
     return _liveConversionEnabled != FALSE &&
+        !_explicitKana &&
         _compositionState.GetPhase() == CompositionPhase::Composing &&
         !_compositionState.Empty() &&
         !_compositionState.IsAlphabeticPreeditActive() &&
@@ -1032,7 +1072,7 @@ BOOL CTextService::_InitLiveConversionSourceView()
     windowClass.lpfnWndProc = LiveConversionSourceViewWindowProc;
     windowClass.hInstance = g_hInst;
     windowClass.hCursor = LoadCursorW(NULL, IDC_ARROW);
-    windowClass.hbrBackground = reinterpret_cast<HBRUSH>(COLOR_WINDOW + 1);
+    windowClass.hbrBackground = nullptr;
     windowClass.lpszClassName = kLiveConversionSourceViewWindowClassName;
     RegisterClassW(&windowClass);
 
@@ -1072,7 +1112,7 @@ void CTextService::_HideLiveConversionSourceView()
 bool CTextService::_IsLiveConversionBusyForCurrentReading(const std::wstring& reading)
 {
     std::lock_guard<std::mutex> lock(_liveConversionMutex);
-    if (_kanaKanjiConverter.IsZenzEnabled())
+    if (_kanaKanjiConverter && _kanaKanjiConverter->IsZenzEnabled())
     {
         return !reading.empty() &&
             _liveConversionLatestRequestedReading == reading &&
@@ -1115,7 +1155,24 @@ std::wstring CTextService::_GetLeftContextText(TfEditCookie ec, ITfRange* pRange
     }
 
     pLeftRange->Release();
+    if(!leftContext.empty()&&leftContext.front()>=0xdc00&&leftContext.front()<=0xdfff)leftContext.erase(0,1);
     return NormalizeLeftContextText(leftContext);
+}
+
+std::wstring CTextService::_GetRightContextText(TfEditCookie ec, ITfRange* range) const
+{
+    if (!range || HasInputScopeOverride()) return {};
+    ITfRange* right=nullptr;
+    if (range->Clone(&right)!=S_OK || !right) return {};
+    std::wstring result; LONG shifted=0;
+    if (right->Collapse(ec,TF_ANCHOR_END)==S_OK && right->ShiftEnd(ec,kMaxZenzLeftContextChars,&shifted,nullptr)==S_OK && shifted>0) {
+        WCHAR buffer[kMaxZenzLeftContextChars+1]{}; ULONG fetched=0;
+        if(right->GetText(ec,0,buffer,kMaxZenzLeftContextChars,&fetched)==S_OK && fetched>0) result.assign(buffer,fetched);
+    }
+    right->Release();
+    // A clipped surrogate must not poison the IPC request.
+    if(!result.empty() && result.back()>=0xd800 && result.back()<=0xdbff) result.pop_back();
+    return NormalizeLeftContextText(result);
 }
 
 void CTextService::_RequestLiveConversionSourceViewUpdate(ITfContext* pContext, ITfRange* pRangeComposition)
@@ -1206,22 +1263,13 @@ void CTextService::_UpdateLiveConversionSourceViewFromRect(const RECT& rc)
 
 void CTextService::_PaintLiveConversionSourceView(HDC hdc, const RECT& bounds) const
 {
-    HBRUSH background = CreateSolidBrush(RGB(255, 252, 245));
-    FillRect(hdc, &bounds, background);
-    DeleteObject(background);
-
-    HPEN borderPen = CreatePen(PS_SOLID, 1, RGB(198, 186, 164));
-    HGDIOBJ oldPen = SelectObject(hdc, borderPen);
-    HGDIOBJ oldBrush = SelectObject(hdc, GetStockObject(HOLLOW_BRUSH));
-    Rectangle(hdc, bounds.left, bounds.top, bounds.right, bounds.bottom);
-    SelectObject(hdc, oldBrush);
-    SelectObject(hdc, oldPen);
-    DeleteObject(borderPen);
+    const auto palette = CandidateTheme::Current(true);
+    CandidateTheme::PaintBackground(hdc, bounds, palette);
 
     int textLeft = bounds.left + 8;
     if (_liveConversionSourceViewBusy)
     {
-        HBRUSH busyBrush = CreateSolidBrush(RGB(0, 120, 215));
+        HBRUSH busyBrush = CreateSolidBrush(palette.accent);
         const int centerY = (bounds.top + bounds.bottom) / 2;
         const RECT iconRect = { bounds.left + 8, centerY - 4, bounds.left + 16, centerY + 4 };
         FillRect(hdc, &iconRect, busyBrush);
@@ -1229,8 +1277,6 @@ void CTextService::_PaintLiveConversionSourceView(HDC hdc, const RECT& bounds) c
         textLeft = bounds.left + 22;
     }
 
-    SetBkMode(hdc, TRANSPARENT);
-    SetTextColor(hdc, RGB(64, 54, 40));
     HFONT font = static_cast<HFONT>(GetStockObject(DEFAULT_GUI_FONT));
     HGDIOBJ oldFont = SelectObject(hdc, font);
     RECT textRect = bounds;
@@ -1244,10 +1290,22 @@ void CTextService::_PaintLiveConversionSourceView(HDC hdc, const RECT& bounds) c
     SelectObject(hdc, oldFont);
 }
 
-void CTextService::_ReloadSettings()
+bool CTextService::_EnsureConverter()
+{
+    if (!_kanaKanjiConverter)
+        _ReloadSettings(true);
+    return _kanaKanjiConverter != nullptr;
+}
+
+void CTextService::_ReloadSettings(bool initializeConverter)
 {
     const SumireSettingsStore::Settings settings = SumireSettingsStore::Load();
     SumireKeymap::LoadRuntimeKeymap(&_keymap, nullptr);
+    if (_jisKanaDefault != settings.jisKanaInput)
+    {
+        _jisKana = _jisKanaDefault = settings.jisKanaInput;
+        _pendingAlphabeticShift = FALSE;
+    }
     _liveConversionEnabled = settings.liveConversionEnabled ? TRUE : FALSE;
     _liveConversionSourceViewEnabled = settings.liveConversionSourceViewEnabled ? TRUE : FALSE;
     if (_liveConversionSourceViewEnabled == FALSE)
@@ -1255,20 +1313,60 @@ void CTextService::_ReloadSettings()
         _HideLiveConversionSourceView();
     }
     _candidatePageSize = settings.candidatePageSize;
-    const std::wstring converterSettingsSignature = BuildConverterSettingsSignature(settings);
-    if (_converterSettingsSignature != converterSettingsSignature)
-    {
-        _kanaKanjiConverter = KanaKanjiConverter();
-        _kanaKanjiConverter.WarmUpZenzAsync();
-        _converterSettingsSignature = converterSettingsSignature;
-        std::lock_guard<std::mutex> lock(_liveConversionMutex);
-        _liveZenzCandidateReading.clear();
-        _liveZenzCandidateLeftContext.clear();
-        _liveZenzCandidateSurface.clear();
-        _liveZenzCandidateVersion = 0;
-        _liveZenzCandidateHasFinal = false;
-    }
     _romajiConverter.ReloadFromSettings();
+    if (!_kanaKanjiConverter && !initializeConverter)
+        return;
+
+    const std::wstring converterSettingsSignature = BuildConverterSettingsSignature(settings);
+    if (!_kanaKanjiConverter || _converterSettingsSignature != converterSettingsSignature)
+    {
+        _CancelDeferredCandidateRefresh();
+        // Build a new generation on the UI thread; in-flight workers retain their own snapshot.
+        try {
+            auto next = std::make_unique<KanaKanjiConverter>();
+            auto snapshot = std::make_shared<const KanaKanjiConverter>(*next);
+            _kanaKanjiConverter = std::move(next);
+            _converterSettingsSignature = converterSettingsSignature;
+            {
+                std::lock_guard<std::mutex> lock(_liveConversionMutex);
+                _liveConversionConverter = std::move(snapshot);
+                ++_liveConversionLatestRequestedVersion;
+                _liveConversionHasPendingRequest = false;
+                _liveConversionPendingReading.clear();
+                _liveConversionPendingLeftContext.clear(); _liveConversionPendingRightContext.clear();
+                _liveConversionLatestRequestedReading.clear();
+                _liveConversionLatestRequestedLeftContext.clear(); _liveConversionLatestRequestedRightContext.clear();
+                _liveConversionCompletedReading.clear();
+                _liveConversionCompletedLeftContext.clear(); _liveConversionCompletedRightContext.clear();
+                _liveConversionCompletedCandidates.clear();
+                _liveConversionCompletedVersion = 0;
+                _liveConversionCompletedIsFinal = false;
+                _liveZenzCandidateReading.clear();
+                _liveZenzCandidateLeftContext.clear(); _liveZenzCandidateRightContext.clear();
+                _liveZenzCandidateSurface.clear();
+                _liveZenzCandidateVersion = 0;
+                _liveZenzCandidateHasFinal = false;
+            }
+            _liveConversionCv.notify_all();
+            _kanaKanjiConverter->WarmUpZenzAsync();
+        } catch (const std::exception&) { /* Retain the usable converter if reload fails. */ }
+    }
+}
+
+void CTextService::_ArmDeferredCandidateRefresh(){
+    if(_liveConversionWindow&&_compositionState.HasDeferredCandidates())SetTimer(_liveConversionWindow,kDeferredCandidatesTimer,200,nullptr);
+}
+void CTextService::_CancelDeferredCandidateRefresh(){
+    if(_liveConversionWindow)KillTimer(_liveConversionWindow,kDeferredCandidatesTimer);
+    _compositionState.CancelDeferredCandidates();
+}
+void CTextService::_PollDeferredCandidates(){
+    try {
+        if(!_IsComposing()||HasInputScopeOverride()||!_compositionState.HasDeferredCandidates()){_CancelDeferredCandidateRefresh();return;}
+        // On the owning apartment thread, not the background callback. Never write document text.
+        if(_kanaKanjiConverter && _compositionState.RefreshDeferredCandidates(*_kanaKanjiConverter)&&_pCandidateList)_pCandidateList->_RefreshCandidates();
+        if(!_compositionState.HasDeferredCandidates())_CancelDeferredCandidateRefresh();
+    }catch(...){_CancelDeferredCandidateRefresh();}
 }
 
 void CTextService::_ApplyCompletedLiveConversionPreview()
@@ -1500,7 +1598,7 @@ void CTextService::_UpdateLanguageBarCompartments()
     case InputMode::Hiragana:
         V_I4(&var) = TF_CONVERSIONMODE_NATIVE |
             TF_CONVERSIONMODE_FULLSHAPE |
-            TF_CONVERSIONMODE_ROMAN;
+            (_jisKana ? 0 : TF_CONVERSIONMODE_ROMAN);
         break;
     case InputMode::FullwidthAlphanumeric:
         V_I4(&var) = TF_CONVERSIONMODE_ALPHANUMERIC |
@@ -1645,7 +1743,8 @@ HRESULT CTextService::_UpdateCompositionText(TfEditCookie ec, ITfContext* pConte
     {
         const std::wstring reading = _compositionState.GetReading();
         const std::wstring leftContext = _GetLeftContextText(ec, pRangeComposition);
-        _QueueLiveConversionRequest(reading, leftContext);
+        const std::wstring rightContext = _GetRightContextText(ec,pRangeComposition);
+        _QueueLiveConversionRequest(reading, leftContext,rightContext);
 
         std::wstring completedReading;
         std::wstring completedLeftContext;
@@ -1655,7 +1754,7 @@ HRESULT CTextService::_UpdateCompositionText(TfEditCookie ec, ITfContext* pConte
             if (_liveConversionCompletedVersion == _liveConversionLatestRequestedVersion &&
                 !reading.empty() &&
                 _liveConversionCompletedReading == reading &&
-                _liveConversionCompletedLeftContext == leftContext)
+                _liveConversionCompletedLeftContext == leftContext && _liveConversionCompletedRightContext == rightContext)
             {
                 completedReading = _liveConversionCompletedReading;
                 completedLeftContext = _liveConversionCompletedLeftContext;
@@ -1776,7 +1875,9 @@ HRESULT CTextService::_ClearCompositionText(TfEditCookie ec, ITfContext* pContex
 
 void CTextService::_ResetCompositionState()
 {
+    _explicitKana = false;
     _CancelLiveConversionRequests();
+    if (_kanaKanjiConverter) _kanaKanjiConverter->ClearSessionCache();
     _HideLiveConversionSourceView();
     _compositionState.Reset();
     _composingText.Reset();
@@ -1850,6 +1951,36 @@ HRESULT CTextService::_SelectLastCandidate(TfEditCookie ec, ITfContext* pContext
     return _UpdateCompositionText(ec, pContext);
 }
 
+void CTextService::_LearnExplicitCommit(TfEditCookie ec, bool explicitChoice)
+{
+    if (!_kanaKanjiConverter || !_pComposition || HasInputScopeOverride() || _GetCompositionInputMode() != InputMode::Hiragana || _compositionState.IsAlphabeticPreeditActive()) return;
+    for (const auto& row : AndroidUserDictionary::MatchTemplates(_compositionState.GetReading()))
+        if (row.word == _compositionState.GetPreedit()) return;
+    if(explicitChoice && AndroidUserDictionary::RememberSymbol(_compositionState.GetReading(),_compositionState.GetPreedit()))return;
+    std::wstring context;
+    ITfRange* range=nullptr;
+    if (_pComposition->GetRange(&range)==S_OK && range) { context=_GetLeftContextText(ec,range); range->Release(); }
+    const auto& paths=_compositionState.GetConversionCandidates();
+    if(explicitChoice&&!paths.empty()&&(paths.front().sourceMask&8)&&!(paths.front().sourceMask&4)&&paths.front().reading==_compositionState.GetReading()&&paths.front().bunsetsu.size()==1&&!(paths.front().correctionMask&4)&&paths.front().surface!=_compositionState.GetPreedit())
+        _kanaKanjiConverter->RejectLearned(_compositionState.GetReading(),paths.front().surface,context);
+    int cost=4500,leftId=-1,rightId=-1;bool phrase=false;
+    for(const auto& path:paths)if(path.reading==_compositionState.GetReading()&&path.surface==_compositionState.GetPreedit()){if(path.correctionMask&4)return;cost=path.totalCost;phrase=path.bunsetsu.size()>1;leftId=path.leftId;rightId=path.rightId;break;}
+    std::vector<LearningSegment> parts;
+    for (const auto& part : _compositionState.LearningSegments()) {
+        LearningSegment item{part.rawText,part.currentDisplayText};
+        item.selected=part.selectedCandidateIndex>0;
+        for(const auto& path:paths) {
+            if(path.reading!=item.reading || path.surface!=item.surface)continue;
+            item.cost=path.totalCost;
+            item.left=path.leftId;
+            item.right=path.rightId;
+            break;
+        }
+        parts.push_back(std::move(item));
+    }
+    _kanaKanjiConverter->RememberCommit(_compositionState.GetReading(),_compositionState.GetPreedit(),explicitChoice,context,cost,phrase,leftId,rightId,parts);
+}
+
 HRESULT CTextService::_CommitCurrentCandidate(TfEditCookie ec, ITfContext* pContext)
 {
     if (!_compositionState.HasSelectedCandidate())
@@ -1888,6 +2019,8 @@ HRESULT CTextService::_CommitCurrentCandidate(TfEditCookie ec, ITfContext* pCont
             return S_OK;
         }
 
+        _LearnExplicitCommit(ec, true);
+        _compositionState.FinishZeroQuery();
         _CloseCandidateList();
         _TerminateComposition(ec, pContext);
         return S_OK;
@@ -1899,6 +2032,8 @@ HRESULT CTextService::_CommitCurrentCandidate(TfEditCookie ec, ITfContext* pCont
         return hr;
     }
 
+    _LearnExplicitCommit(ec, false);
+    _compositionState.FinishZeroQuery();
     _CloseCandidateList();
     _TerminateComposition(ec, pContext);
     return S_OK;
